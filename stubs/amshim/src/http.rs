@@ -814,3 +814,275 @@ unsafe extern "system" fn f_cookie_manager(_: *mut Obj, out: *mut *mut Obj) -> H
 
 struct Transfer { status: u16, version: String, reason: String, headers: Vec<(String, String)>, body: Arc<hc::Body> }
 #[link(name = "winhttp")]
+extern "system" {
+    fn WinHttpOpen(agent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> *mut c_void;
+    fn WinHttpConnect(s: *mut c_void, host: *const u16, port: u16, r: u32) -> *mut c_void;
+    fn WinHttpOpenRequest(c: *mut c_void, verb: *const u16, path: *const u16, ver: *const u16, referrer: *const u16, accept: *const *const u16, flags: u32) -> *mut c_void;
+    fn WinHttpSetOption(h: *mut c_void, opt: u32, buf: *const c_void, len: u32) -> i32;
+    fn WinHttpAddRequestHeaders(h: *mut c_void, hdr: *const u16, len: u32, flags: u32) -> i32;
+    fn WinHttpSendRequest(h: *mut c_void, hdr: *const u16, hlen: u32, opt: *const c_void, olen: u32, total: u32, ctx: usize) -> i32;
+    fn WinHttpReceiveResponse(h: *mut c_void, r: *mut c_void) -> i32;
+    fn WinHttpQueryHeaders(h: *mut c_void, level: u32, name: *const u16, buf: *mut c_void, len: *mut u32, idx: *mut u32) -> i32;
+    fn WinHttpQueryDataAvailable(h: *mut c_void, n: *mut u32) -> i32;
+    fn WinHttpReadData(h: *mut c_void, buf: *mut c_void, n: u32, read: *mut u32) -> i32;
+    fn WinHttpCloseHandle(h: *mut c_void) -> i32;
+}
+extern "system" { fn GetLastError() -> u32; }
+fn w(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
+struct H(*mut c_void);
+unsafe impl Send for H {}
+impl Drop for H { fn drop(&mut self) { if !self.0.is_null() { unsafe { WinHttpCloseHandle(self.0); } } } }
+unsafe fn last_hr() -> Hr { (0x8007_0000u32 | GetLastError() & 0xffff) as i32 }
+
+unsafe fn transfer(s: &Outgoing) -> Result<Transfer, Hr> {
+    static SESSION: OnceLock<usize> = OnceLock::new();
+    let session = *SESSION.get_or_init(|| WinHttpOpen(w("Mozilla/5.0").as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0) as usize) as *mut c_void;
+    if session.is_null() { return Err(last_hr()); }
+    let (https, host, port, path) = hc::parse_url(&s.url).ok_or(E_INVALIDARG)?;
+    let conn = H(WinHttpConnect(session, w(&host).as_ptr(), port, 0));
+    if conn.0.is_null() { return Err(last_hr()); }
+    let req = H(WinHttpOpenRequest(conn.0, w(&s.method).as_ptr(), w(&path).as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), if https { 0x0080_0000 } else { 0 }));
+    if req.0.is_null() { return Err(last_hr()); }
+    let disable: u32 = if s.redirect { 0 } else { 2 } | if s.cookies { 0 } else { 1 };
+    if disable != 0 { WinHttpSetOption(req.0, 63, &disable as *const u32 as *const c_void, 4); }
+    let hdrs: String = s.headers.iter()
+        .filter(|(n, _)| !n.eq_ignore_ascii_case("Host") && !n.eq_ignore_ascii_case("Content-Length") && !(s.decompress && n.eq_ignore_ascii_case("Accept-Encoding")))
+        .map(|(n, v)| format!("{n}: {v}\r\n")).collect();
+    if !hdrs.is_empty() && WinHttpAddRequestHeaders(req.0, w(&hdrs).as_ptr(), u32::MAX, 0x2000_0000 | 0x8000_0000) == 0 { return Err(last_hr()); }
+    let n = s.body.len() as u32;
+    if WinHttpSendRequest(req.0, std::ptr::null(), 0, s.body.as_ptr() as *const c_void, n, n, 0) == 0 { return Err(last_hr()); }
+    if WinHttpReceiveResponse(req.0, std::ptr::null_mut()) == 0 { return Err(last_hr()); }
+    let mut len = 0u32;
+    WinHttpQueryHeaders(req.0, 22, std::ptr::null(), std::ptr::null_mut(), &mut len, std::ptr::null_mut());
+    let mut raw = vec![0u16; len as usize / 2 + 1];
+    if WinHttpQueryHeaders(req.0, 22, std::ptr::null(), raw.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut()) == 0 { return Err(last_hr()); }
+    let (version, status, reason, headers) = hc::parse_raw_headers(&String::from_utf16_lossy(&raw[..len as usize / 2]));
+    let range = hc::get(&s.headers, "Range").unwrap_or_default();
+    if status != 200 || s.method != "GET" || s.url.contains("streamingaudio") { crate::diag::trace(&format!("http: {} {} headers {status} range [{range}] len {:?}", s.method, s.url.split('?').next().unwrap_or(""), hc::get(&headers, "Content-Length"))); }
+    let body = Arc::new(hc::Body::new());
+    let (b, label) = (body.clone(), format!("{} {} -> {status}", s.method, s.url));
+    std::thread::spawn(move || unsafe {
+        let (_conn, req) = (conn, req);
+        let mut buf = vec![0u8; 1 << 16];
+        let err = loop {
+            if Arc::strong_count(&b) == 1 { break 0x8000_4004u32 as i32; }
+            let mut avail = 0u32;
+            if WinHttpQueryDataAvailable(req.0, &mut avail) == 0 { break last_hr(); }
+            if avail == 0 { break 0; }
+            let mut read = 0u32;
+            if WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, avail.min(buf.len() as u32), &mut read) == 0 { break last_hr(); }
+            if read == 0 { break 0; }
+            b.push(&buf[..read as usize]);
+            if b.len() >> 20 != (b.len() - read as usize) >> 20 { crate::diag::trace(&format!("http: {label} ... {} MB", b.len() >> 20)); }
+        };
+        b.finish(err);
+        crate::diag::trace(&format!("http: {label} ({} bytes{})", b.len(), if err < 0 { format!(", failed {err:#x}") } else { String::new() }));
+        if let (Some(d), Ok(all)) = (std::env::var_os("AMSHIM_HTTPDUMP"), b.all()) {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = std::fs::write(std::path::Path::new(&d).join(format!("{}-{n}.body", std::process::id())), &all);
+        }
+    });
+    Ok(Transfer { status, version, reason, headers, body })
+}
+
+struct Client { filter: P, headers: P }
+static CLIENT_IIDS: [(Guid, usize); 3] = [(IID_CLIENT, 0), (IID_CLOSABLE, 1), (IID_CLIENT2, 2)];
+unsafe fn new_client(filter: *mut Obj) -> *mut Obj {
+    let f = if filter.is_null() { P(new_filter()) } else { P::add(filter) };
+    let fi = qi(f.0, &IID_FILTER);
+    if fi.is_null() { return std::ptr::null_mut(); }
+    make(T_CLIENT, &[CLIENT_VT.0.as_ptr(), CLIENT_CLOSE_VT.0.as_ptr(), CLIENT2_VT.0.as_ptr()], &CLIENT_IIDS, Client { filter: P(fi), headers: P(new_headers(0, Vec::new())) })
+}
+unsafe fn client_send(o: *mut Obj, req: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let c = d::<Client, 0>(o);
+    if let Some(h) = ours::<Request>(req, T_REQUEST).and_then(|r| ours::<Headers>(r.headers.0, T_HEADERS)) {
+        let mut l = h.list.lock().unwrap();
+        for (n, v) in headers_list(c.headers.0) { if hc::get(&l, &n).is_none() { l.push((n, v)); } }
+    }
+    slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *mut *mut Obj) -> Hr>(c.filter.0, 6)(c.filter.0, req, out)
+}
+unsafe fn client_simple(o: *mut Obj, method: &str, uri: *mut Obj, content: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let m = P(new_method(method));
+    let req = P(new_request(m.0, uri));
+    if !content.is_null() { rq_put_content(req.0, content); }
+    client_send(o, req.0, out)
+}
+unsafe extern "system" fn cl_delete(o: *mut Obj, uri: *mut Obj, out: *mut *mut Obj) -> Hr { client_simple(o, "DELETE", uri, std::ptr::null_mut(), out) }
+unsafe extern "system" fn cl_get(o: *mut Obj, uri: *mut Obj, out: *mut *mut Obj) -> Hr { client_simple(o, "GET", uri, std::ptr::null_mut(), out) }
+unsafe extern "system" fn cl_get_opt(o: *mut Obj, uri: *mut Obj, _opt: i32, out: *mut *mut Obj) -> Hr { cl_get(o, uri, out) }
+unsafe extern "system" fn cl_post(o: *mut Obj, uri: *mut Obj, content: *mut Obj, out: *mut *mut Obj) -> Hr { client_simple(o, "POST", uri, content, out) }
+unsafe extern "system" fn cl_put(o: *mut Obj, uri: *mut Obj, content: *mut Obj, out: *mut *mut Obj) -> Hr { client_simple(o, "PUT", uri, content, out) }
+unsafe extern "system" fn cl_send(o: *mut Obj, req: *mut Obj, out: *mut *mut Obj) -> Hr { client_send(o, req, out) }
+unsafe extern "system" fn cl_send_opt(o: *mut Obj, req: *mut Obj, _opt: i32, out: *mut *mut Obj) -> Hr { client_send(o, req, out) }
+unsafe extern "system" fn cl_headers(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<Client, 0>(o).headers.out(); S_OK }
+static CLIENT_VT: Vtbl<17> = vt!(17, Client, 0; cl_delete, cl_get, cl_get_opt, nyi::<109>, nyi::<110>, nyi::<111>, cl_post, cl_put, cl_send, cl_send_opt, cl_headers);
+static CLIENT_CLOSE_VT: Vtbl<7> = vt!(7, Client, 1; ok);
+const T_RESULT: u32 = 18; const T_DONE: u32 = 19;
+struct ReqResult { err: Hr, req: P, resp: P }
+static RESULT_IIDS: [(Guid, usize); 2] = [(IID_REQUEST_RESULT, 0), (IID_CLOSABLE, 1)];
+unsafe extern "system" fn rr_error(o: *mut Obj, v: *mut Hr) -> Hr { *v = d::<ReqResult, 0>(o).err; S_OK }
+unsafe extern "system" fn rr_request(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<ReqResult, 0>(o).req.out(); S_OK }
+unsafe extern "system" fn rr_response(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<ReqResult, 0>(o).resp.out(); S_OK }
+unsafe extern "system" fn rr_ok(o: *mut Obj, v: *mut u8) -> Hr { *v = (d::<ReqResult, 0>(o).err >= 0) as u8; S_OK }
+static RESULT_VT: Vtbl<10> = vt!(10, ReqResult, 0; rr_error, rr_request, rr_response, rr_ok);
+static RESULT_CLOSE_VT: Vtbl<7> = vt!(7, ReqResult, 1; ok);
+struct Done { outer: P, req: P }
+static DONE_IIDS: [(Guid, usize); 1] = [(IID_RESPONSE_DONE, 0)];
+unsafe extern "system" fn done_invoke(o: *mut Obj, inner: *mut Obj, status: i32) -> Hr {
+    let dn = d::<Done, 0>(o);
+    let (mut resp, mut err) = (std::ptr::null_mut(), S_OK);
+    if status == 1 {
+        err = slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(inner, 10)(inner, &mut resp);
+    } else {
+        let info = qi(inner, &IID_ASYNC_INFO);
+        if !info.is_null() { slot::<unsafe extern "system" fn(*mut Obj, *mut Hr) -> Hr>(info, 8)(info, &mut err); release(info); }
+        if err >= 0 { err = 0x8000_4004u32 as i32; }
+    }
+    let r = make(T_RESULT, &[RESULT_VT.0.as_ptr(), RESULT_CLOSE_VT.0.as_ptr()], &RESULT_IIDS, ReqResult { err, req: P::add(dn.req.0), resp: P(resp) });
+    complete(dn.outer.0, Ok(Res::Obj(P(r))));
+    S_OK
+}
+static DONE_VT: Vtbl<4> = Vtbl([c_qi::<Done, 0> as *const (), c_addref::<Done, 0> as *const (), c_release::<Done, 0> as *const (), done_invoke as *const ()]);
+unsafe fn client_try_send(o: *mut Obj, req: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let outer = new_op(IID_OP_REQUEST_RESULT);
+    let mut inner = std::ptr::null_mut();
+    let hr = client_send(face(com::<Client, 2>(o), 0), req, &mut inner);
+    let done = P(make(T_DONE, &[DONE_VT.0.as_ptr()], &DONE_IIDS, Done { outer: P::add(outer), req: P::add(req) }));
+    if hr < 0 || inner.is_null() {
+        let r = make(T_RESULT, &[RESULT_VT.0.as_ptr(), RESULT_CLOSE_VT.0.as_ptr()], &RESULT_IIDS, ReqResult { err: if hr < 0 { hr } else { E_FAIL }, req: P::add(req), resp: P::null() });
+        complete(outer, Ok(Res::Obj(P(r))));
+    } else {
+        slot::<unsafe extern "system" fn(*mut Obj, *mut Obj) -> Hr>(inner, 8)(inner, done.0);
+        release(inner);
+    }
+    *out = outer;
+    S_OK
+}
+unsafe extern "system" fn cl2_try_send(o: *mut Obj, req: *mut Obj, out: *mut *mut Obj) -> Hr { client_try_send(o, req, out) }
+unsafe extern "system" fn cl2_try_send_opt(o: *mut Obj, req: *mut Obj, _opt: i32, out: *mut *mut Obj) -> Hr { client_try_send(o, req, out) }
+static CLIENT2_VT: Vtbl<16> = vt!(16, Client, 2; nyi::<156>, nyi::<157>, nyi::<158>, nyi::<159>, nyi::<160>, nyi::<161>, nyi::<162>, nyi::<163>, cl2_try_send, cl2_try_send_opt);
+
+pub(crate) struct Factory;
+pub(crate) unsafe fn static_factory(cell: &'static OnceLock<usize>, vts: &[*const *const ()], iids: &'static [(Guid, usize)]) -> *mut Obj {
+    let f = *cell.get_or_init(|| make(T_FACTORY, vts, iids, Factory) as usize) as *mut Obj;
+    c_addref::<Factory, 0>(f);
+    f
+}
+macro_rules! fvt { ($n:literal, $k:literal; $($f:expr),*) => { vt!($n, Factory, $k; $($f),*) }; }
+pub(crate) use fvt;
+
+unsafe extern "system" fn act_none(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = std::ptr::null_mut(); E_NOTIMPL }
+unsafe extern "system" fn act_client(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = new_client(std::ptr::null_mut()); if (*out).is_null() { E_FAIL } else { S_OK } }
+unsafe extern "system" fn client_create(_: *mut Obj, filter: *mut Obj, out: *mut *mut Obj) -> Hr { *out = new_client(filter); if (*out).is_null() { E_INVALIDARG } else { S_OK } }
+unsafe extern "system" fn act_filter(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = new_filter(); S_OK }
+unsafe extern "system" fn filter_for_user(_: *mut Obj, _user: *mut Obj, out: *mut *mut Obj) -> Hr { *out = new_filter(); S_OK }
+unsafe extern "system" fn act_request(_: *mut Obj, out: *mut *mut Obj) -> Hr { let m = P(new_method("GET")); *out = new_request(m.0, std::ptr::null_mut()); S_OK }
+unsafe extern "system" fn request_create(_: *mut Obj, m: *mut Obj, uri: *mut Obj, out: *mut *mut Obj) -> Hr { *out = new_request(m, uri); S_OK }
+unsafe extern "system" fn act_response(_: *mut Obj, out: *mut *mut Obj) -> Hr { response_create(std::ptr::null_mut(), 200, out) }
+unsafe extern "system" fn response_create(_: *mut Obj, status: i32, out: *mut *mut Obj) -> Hr {
+    *out = new_response(status, 2, String::new(), new_content(Vec::new(), Vec::new()), Vec::new(), std::ptr::null_mut());
+    S_OK
+}
+unsafe extern "system" fn method_create(_: *mut Obj, m: *mut c_void, out: *mut *mut Obj) -> Hr { *out = new_method(&hstring_to_string(m)); S_OK }
+unsafe extern "system" fn method_static<const I: usize>(_: *mut Obj, out: *mut *mut Obj) -> Hr {
+    *out = new_method(["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"][I]);
+    S_OK
+}
+unsafe extern "system" fn buffer_content(_: *mut Obj, b: *mut Obj, out: *mut *mut Obj) -> Hr {
+    *out = new_content(crate::crypto::read_buffer(b).unwrap_or_default(), Vec::new());
+    S_OK
+}
+unsafe extern "system" fn buffer_content_range(_: *mut Obj, b: *mut Obj, off: u32, n: u32, out: *mut *mut Obj) -> Hr {
+    let all = crate::crypto::read_buffer(b).unwrap_or_default();
+    let (s, e) = ((off as usize).min(all.len()), (off as usize + n as usize).min(all.len()));
+    *out = new_content(all[s..e].to_vec(), Vec::new());
+    S_OK
+}
+unsafe extern "system" fn act_content_headers(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = new_headers(2, Vec::new()); S_OK }
+unsafe extern "system" fn media_create(_: *mut Obj, s: *mut c_void, out: *mut *mut Obj) -> Hr { *out = new_media(&hstring_to_string(s)); S_OK }
+unsafe extern "system" fn media_try_parse(_: *mut Obj, s: *mut c_void, out: *mut *mut Obj, r: *mut u8) -> Hr { *out = new_media(&hstring_to_string(s)); *r = 1; S_OK }
+unsafe extern "system" fn cred_scheme(_: *mut Obj, s: *mut c_void, out: *mut *mut Obj) -> Hr { *out = new_cred(hstring_to_string(s), String::new()); S_OK }
+unsafe extern "system" fn cred_scheme_token(_: *mut Obj, s: *mut c_void, t: *mut c_void, out: *mut *mut Obj) -> Hr { *out = new_cred(hstring_to_string(s), hstring_to_string(t)); S_OK }
+unsafe extern "system" fn cred_parse(_: *mut Obj, s: *mut c_void, out: *mut *mut Obj) -> Hr {
+    let s = hstring_to_string(s);
+    let (a, b) = s.split_once(' ').unwrap_or((&s, ""));
+    *out = new_cred(a.to_string(), b.trim().to_string());
+    S_OK
+}
+unsafe extern "system" fn cred_try_parse(o: *mut Obj, s: *mut c_void, out: *mut *mut Obj, r: *mut u8) -> Hr { cred_parse(o, s, out); *r = 1; S_OK }
+
+static CLIENT_F0: Vtbl<7> = fvt!(7, 0; act_client);
+static CLIENT_F1: Vtbl<7> = fvt!(7, 1; client_create);
+static FILTER_F0: Vtbl<7> = fvt!(7, 0; act_filter);
+static FILTER_F1: Vtbl<7> = fvt!(7, 1; filter_for_user);
+static REQUEST_F0: Vtbl<7> = fvt!(7, 0; act_request);
+static REQUEST_F1: Vtbl<7> = fvt!(7, 1; request_create);
+static RESPONSE_F0: Vtbl<7> = fvt!(7, 0; act_response);
+static RESPONSE_F1: Vtbl<7> = fvt!(7, 1; response_create);
+static NONE_F0: Vtbl<7> = fvt!(7, 0; act_none);
+static METHOD_F1: Vtbl<7> = fvt!(7, 1; method_create);
+static METHOD_F2: Vtbl<13> = fvt!(13, 2; method_static::<0>, method_static::<1>, method_static::<2>, method_static::<3>, method_static::<4>, method_static::<5>, method_static::<6>);
+static BUFFER_F1: Vtbl<8> = fvt!(8, 1; buffer_content, buffer_content_range);
+static CHEADERS_F0: Vtbl<7> = fvt!(7, 0; act_content_headers);
+static MEDIA_F1: Vtbl<7> = fvt!(7, 1; media_create);
+static MEDIA_F2: Vtbl<8> = fvt!(8, 2; media_create, media_try_parse);
+static CRED_F1: Vtbl<8> = fvt!(8, 1; cred_scheme, cred_scheme_token);
+static CRED_F2: Vtbl<8> = fvt!(8, 2; cred_parse, cred_try_parse);
+
+const IID_URI: Guid = g(0x9e365e57, 0x48b2, 0x4160, [0x95, 0x6f, 0xc7, 0x38, 0x51, 0x20, 0xbb, 0xfc]);
+const IID_URI_FACTORY: Guid = g(0x44a9796f, 0x723e, 0x4fdf, [0xa2, 0x18, 0x03, 0x3e, 0x75, 0xb0, 0xc0, 0x84]);
+const IID_URI_CANON: Guid = g(0x758d9661, 0x221c, 0x480f, [0xa3, 0x39, 0x50, 0x65, 0x66, 0x73, 0xf4, 0x6f]);
+unsafe fn uri_slot_string(o: *mut Obj, n: usize, out: *mut *mut c_void) -> Hr {
+    let u = qi(crate::extend::outer(o), &IID_URI);
+    if u.is_null() { *out = std::ptr::null_mut(); return E_NOINTERFACE; }
+    let hr = slot::<unsafe extern "system" fn(*mut Obj, *mut *mut c_void) -> Hr>(u, n)(u, out);
+    release(u);
+    hr
+}
+unsafe extern "system" fn uri_canonical(o: *mut Obj, out: *mut *mut c_void) -> Hr { uri_slot_string(o, 6, out) }
+unsafe extern "system" fn uri_display_iri(o: *mut Obj, out: *mut *mut c_void) -> Hr { uri_slot_string(o, 7, out) }
+static URI_CANON_VT: Vtbl<8> = Vtbl([
+    crate::extend::t_qi::<0> as *const (), crate::extend::t_addref::<0> as *const (), crate::extend::t_release::<0> as *const (),
+    getiids as *const (), getname as *const (), gettrust as *const (), uri_canonical as *const (), uri_display_iri as *const (),
+]);
+static URI_STR_VT: Vtbl<7> = Vtbl([
+    crate::extend::t_qi::<0> as *const (), crate::extend::t_addref::<0> as *const (), crate::extend::t_release::<0> as *const (),
+    getiids as *const (), getname as *const (), gettrust as *const (), uri_canonical as *const (),
+]);
+unsafe extern "system" fn uri_suspicious(_: *mut Obj, out: *mut u8) -> Hr { *out = 0; S_OK }
+unsafe fn extend_uri() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        #[link(name = "runtimeobject")]
+        extern "system" { fn RoGetActivationFactory(c: *mut c_void, iid: *const Guid, out: *mut *mut Obj) -> Hr; }
+        let mut f = std::ptr::null_mut();
+        if RoGetActivationFactory(HString::new("Windows.Foundation.Uri").0, &IID_URI_FACTORY, &mut f) < 0 || f.is_null() { return; }
+        let mut u = std::ptr::null_mut();
+        if slot::<unsafe extern "system" fn(*mut Obj, *mut c_void, *mut *mut Obj) -> Hr>(f, 6)(f, HString::new("http://localhost/").0, &mut u) >= 0 && !u.is_null() {
+            crate::extend::add_interface(u, &[IID_URI], IID_URI_CANON, &URI_CANON_VT.0);
+            crate::extend::add_interface(u, &[IID_URI], IID_STRINGABLE, &URI_STR_VT.0);
+            patch_vtbl(u, 20, uri_suspicious as *const ());
+            release(u);
+        }
+        release(f);
+    });
+}
+
+pub unsafe fn factory(class: &str) -> *mut Obj {
+    extend_uri();
+    macro_rules! fac { ($vts:expr, $iids:expr) => {{ static C: OnceLock<usize> = OnceLock::new(); static I: &[(Guid, usize)] = $iids; static_factory(&C, $vts, I) }}; }
+    match class {
+        "Windows.Web.Http.HttpClient" => fac!(&[CLIENT_F0.0.as_ptr(), CLIENT_F1.0.as_ptr()], &[(IID_IACTIVATIONFACTORY, 0), (IID_CLIENT_FACTORY, 1)]),
+        "Windows.Web.Http.Filters.HttpBaseProtocolFilter" => fac!(&[FILTER_F0.0.as_ptr(), FILTER_F1.0.as_ptr()], &[(IID_IACTIVATIONFACTORY, 0), (IID_BPF_STATICS, 1)]),
+        "Windows.Web.Http.HttpRequestMessage" => fac!(&[REQUEST_F0.0.as_ptr(), REQUEST_F1.0.as_ptr()], &[(IID_IACTIVATIONFACTORY, 0), (IID_REQUEST_FACTORY, 1)]),
+        "Windows.Web.Http.HttpResponseMessage" => fac!(&[RESPONSE_F0.0.as_ptr(), RESPONSE_F1.0.as_ptr()], &[(IID_IACTIVATIONFACTORY, 0), (IID_RESPONSE_FACTORY, 1)]),
+        "Windows.Web.Http.HttpMethod" => fac!(&[NONE_F0.0.as_ptr(), METHOD_F1.0.as_ptr(), METHOD_F2.0.as_ptr()], &[(IID_IACTIVATIONFACTORY, 0), (IID_METHOD_FACTORY, 1), (IID_METHOD_STATICS, 2)]),
+        "Windows.Web.Http.HttpCookie" => fac!(&[NONE_F0.0.as_ptr(), COOKIE_F1.0.as_ptr()], &[(IID_IACTIVATIONFACTORY, 0), (IID_COOKIE_FACTORY, 1)]),
+        "Windows.Web.Http.HttpBufferContent" => fac!(&[NONE_F0.0.as_ptr(), BUFFER_F1.0.as_ptr()], &[(IID_IACTIVATIONFACTORY, 0), (IID_BUFFER_CONTENT_FACTORY, 1)]),
+        "Windows.Web.Http.Headers.HttpContentHeaderCollection" => fac!(&[CHEADERS_F0.0.as_ptr()], &[(IID_IACTIVATIONFACTORY, 0)]),
+        "Windows.Web.Http.Headers.HttpMediaTypeHeaderValue" => fac!(&[NONE_F0.0.as_ptr(), MEDIA_F1.0.as_ptr(), MEDIA_F2.0.as_ptr()], &[(IID_IACTIVATIONFACTORY, 0), (IID_MEDIA_FACTORY, 1), (IID_MEDIA_STATICS, 2)]),
+        "Windows.Web.Http.Headers.HttpCredentialsHeaderValue" => fac!(&[NONE_F0.0.as_ptr(), CRED_F1.0.as_ptr(), CRED_F2.0.as_ptr()], &[(IID_IACTIVATIONFACTORY, 0), (IID_CRED_FACTORY, 1), (IID_CRED_STATICS, 2)]),
+        _ => std::ptr::null_mut(),
+    }
+}
