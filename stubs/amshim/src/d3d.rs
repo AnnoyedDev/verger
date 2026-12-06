@@ -116,3 +116,121 @@ unsafe fn cut_out_shadow_source(ctx: *mut Obj, draw: impl FnOnce()) {
     slot::<unsafe extern "system" fn(*mut Obj, u32, *mut *mut Obj, *mut *mut Obj)>(ctx, 89)(ctx, 1, &mut rtv, std::ptr::null_mut());
     let key = (view_resource(srv), view_resource(rtv));
     let pair = { let mut l = SHADOW_SOURCES.lock().unwrap(); l.iter().position(|&p| p == key).map(|i| l.remove(i)) };
+    let Some((s, a)) = pair else { return draw() };
+    release(s as *mut Obj); release(a as *mut Obj);
+    static CUT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cut = *CUT.get_or_init(|| {
+        let mut dev = std::ptr::null_mut();
+        slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj)>(ctx, 3)(ctx, &mut dev);
+        let mut d = [0u32; 66];
+        d[2..10].copy_from_slice(&[1, 1, 6, 1, 1, 6, 1, 15]);
+        let mut bs = std::ptr::null_mut();
+        slot::<unsafe extern "system" fn(*mut Obj, *const [u32; 66], *mut *mut Obj) -> Hr>(dev, 20)(dev, &d, &mut bs);
+        release(dev);
+        bs as usize
+    });
+    if cut == 0 { return draw(); }
+    let (mut old, mut factor, mut mask) = (std::ptr::null_mut(), [0f32; 4], 0u32);
+    slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj, *mut [f32; 4], *mut u32)>(ctx, 91)(ctx, &mut old, &mut factor, &mut mask);
+    slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *const [f32; 4], u32)>(ctx, 35)(ctx, cut as *mut Obj, &factor, mask);
+    draw();
+    slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *const [f32; 4], u32)>(ctx, 35)(ctx, old, &factor, mask);
+    if !old.is_null() { release(old); }
+}
+
+static ORIG_DRAW_INDEXED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static ORIG_DRAW: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+unsafe extern "system" fn draw_indexed(ctx: *mut Obj, n: u32, start: u32, base: i32) {
+    let f = std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj, u32, u32, i32)>(*ORIG_DRAW_INDEXED.get().unwrap());
+    cut_out_shadow_source(ctx, || guarded(ctx, || f(ctx, n, start, base)));
+}
+unsafe extern "system" fn draw(ctx: *mut Obj, n: u32, start: u32) {
+    let f = std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj, u32, u32)>(*ORIG_DRAW.get().unwrap());
+    cut_out_shadow_source(ctx, || guarded(ctx, || f(ctx, n, start)));
+}
+
+static ORIG_SWAP_STATE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+thread_local! { static SWAP_LOCKS: std::cell::RefCell<Vec<(usize, crate::d2d::D2dLock)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+unsafe extern "system" fn swap_state(ctx: *mut Obj, state: *mut Obj, prev: *mut *mut Obj) {
+    let f = std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj, *mut Obj, *mut *mut Obj)>(*ORIG_SWAP_STATE.get().unwrap());
+    let restoring = SWAP_LOCKS.with(|l| l.borrow().last().map_or(false, |e| e.0 == state as usize));
+    if restoring {
+        f(ctx, state, prev);
+        SWAP_LOCKS.with(|l| l.borrow_mut().pop());
+        return;
+    }
+    let lock = crate::d2d::D2dLock::new();
+    let mut old = std::ptr::null_mut();
+    f(ctx, state, &mut old);
+    if old.is_null() { return; }
+    if prev.is_null() { release(old); return; }
+    *prev = old;
+    let depth = SWAP_LOCKS.with(|l| { let mut l = l.borrow_mut(); l.push((old as usize, lock)); l.len() });
+    if depth > 1 { crate::diag::trace(&format!("SwapDeviceContextState nested depth {depth} from {}", crate::diag::caller(1))); }
+}
+
+static PARTNER_VTBL: Vtbl<16> = Vtbl([
+    t_qi::<0> as *const (), t_addref::<0> as *const (), t_release::<0> as *const (),
+    p_ok as *const (), p_unk::<4> as *const (), p_create_texture as *const (), p_set_guard as *const (), p_empty_guard as *const (), p_remove_guard as *const (),
+    p_unk::<9> as *const (), p_unk::<10> as *const (), p_unk::<11> as *const (), p_unk::<12> as *const (), p_unk::<13> as *const (),
+    p_unk::<14> as *const (), p_unk::<15> as *const (),
+]);
+
+static SHARED: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+unsafe fn prune_shared(list: &mut Vec<(usize, usize)>) {
+    list.retain(|&(dup, r)| {
+        let mut info = [0u32; 14];
+        let alive = NtQueryObject(dup as *mut c_void, 0, info.as_mut_ptr() as _, 56, std::ptr::null_mut()) < 0 || info[2] > 1;
+        if !alive { CloseHandle(dup as *mut c_void); release(r as *mut Obj); }
+        alive
+    });
+}
+
+unsafe extern "system" fn create_shared_handle(res: *mut Obj, _attrs: *const c_void, _access: u32, name: *const u16, out: *mut *mut c_void) -> Hr {
+    if !name.is_null() { crate::diag::trace("CreateSharedHandle: named sharing not supported"); return E_NOTIMPL; }
+    let mut list = SHARED.lock().unwrap();
+    prune_shared(&mut list);
+    let unk = qi(res, &IID_IUNKNOWN);
+    let h = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+    let mut dup = std::ptr::null_mut();
+    if unk.is_null() || h.is_null() || DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &mut dup, 0, 0, 2) == 0 {
+        if !unk.is_null() { release(unk); }
+        if !h.is_null() { CloseHandle(h); }
+        return E_FAIL;
+    }
+    list.push((dup as usize, unk as usize));
+    *out = h;
+    S_OK
+}
+unsafe extern "system" fn open_shared(_dev: *mut Obj, h: *mut c_void, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+    *out = std::ptr::null_mut();
+    let Some(&(_, r)) = SHARED.lock().unwrap().iter().find(|e| crate::dcomp::same_object(e.0, h as usize)) else {
+        crate::diag::trace(&format!("OpenSharedResource: unknown handle {h:?}"));
+        return E_INVALIDARG;
+    };
+    slot::<unsafe extern "system" fn(*mut Obj, *const Guid, *mut *mut Obj) -> Hr>(r as *mut Obj, 0)(r as *mut Obj, iid, out)
+}
+
+static ORIG_CREATE_PS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static ORIG_CREATE_VS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static ORIG_CREATE_IL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static SHADER_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+unsafe extern "system" fn create_ps_dump(dev: *mut Obj, code: *const u8, len: usize, link: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let hr = std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj, *const u8, usize, *mut Obj, *mut *mut Obj) -> Hr>(*ORIG_CREATE_PS.get().unwrap())(dev, code, len, link, out);
+    disasm("ps", code, len, hr, out);
+    hr
+}
+unsafe extern "system" fn create_vs_dump(dev: *mut Obj, code: *const u8, len: usize, link: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let hr = std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj, *const u8, usize, *mut Obj, *mut *mut Obj) -> Hr>(*ORIG_CREATE_VS.get().unwrap())(dev, code, len, link, out);
+    disasm("vs", code, len, hr, out);
+    hr
+}
+unsafe extern "system" fn create_il_dump(dev: *mut Obj, el: *const [u32; 8], n: u32, code: *const u8, len: usize, out: *mut *mut Obj) -> Hr {
+    let hr = std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj, *const [u32; 8], u32, *const u8, usize, *mut *mut Obj) -> Hr>(*ORIG_CREATE_IL.get().unwrap())(dev, el, n, code, len, out);
+    let items: Vec<String> = (0..n as usize).map(|i| {
+        let e = &*el.add(i);
+        let name = std::ffi::CStr::from_ptr(*(e as *const _ as *const *const std::ffi::c_char)).to_string_lossy();
+        format!("{name}{} fmt {} slot {} off {} class {}", e[2], e[3], e[4], e[5], e[6])
+    }).collect();
+    crate::diag::trace(&format!("InputLayout {:?}: {}", if out.is_null() { std::ptr::null_mut() } else { *out }, items.join(", ")));
