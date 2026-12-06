@@ -250,3 +250,130 @@ mod win {
         }
         f
     }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn DWriteCreateFactory(ty: u32, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+        let name: Vec<u16> = "dwrite.dll\0".encode_utf16().collect();
+        let f = GetProcAddress(LoadLibraryW(name.as_ptr()), b"DWriteCreateFactory\0".as_ptr());
+        if f.is_null() { return E_NOTIMPL; }
+        let real: unsafe extern "system" fn(u32, *const Guid, *mut *mut Obj) -> Hr = std::mem::transmute(f);
+        let hr = real(ty, iid, out);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        if hr >= 0 {
+            ONCE.call_once(|| {
+                let mut fac = std::ptr::null_mut();
+                if real(0, &IID_IDWRITEFACTORY, &mut fac) < 0 { return; }
+                let f6 = qi(fac, &IID_IDWRITEFACTORY6);
+                if !f6.is_null() {
+                    for model in 0..2 {
+                        let mut c = std::ptr::null_mut();
+                        slot::<unsafe extern "system" fn(*mut Obj, i32, i32, *mut *mut Obj) -> Hr>(f6, 51)(f6, 0, model, &mut c);
+                    }
+                    release(f6);
+                }
+                let mut coll = std::ptr::null_mut();
+                if slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj, i32) -> Hr>(fac, 3)(fac, &mut coll, 0) >= 0 {
+                    let mut fam = std::ptr::null_mut();
+                    if slot::<unsafe extern "system" fn(*mut Obj, u32, *mut *mut Obj) -> Hr>(coll, 4)(coll, 0, &mut fam) >= 0 {
+                        let f2 = qi(fam, &IID_IDWRITEFONTFAMILY2);
+                        if !f2.is_null() { patch_vtbl(f2, 12, matching_fonts as *const ()); release(f2); }
+                        release(fam);
+                    }
+                    if SYSTEM_FONTS.set(coll as usize).is_err() { release(coll); }
+                }
+                let (mut fmt, mut lay) = (std::ptr::null_mut(), std::ptr::null_mut());
+                let fam: Vec<u16> = "Tahoma\0".encode_utf16().collect();
+                let loc: Vec<u16> = "en-us\0".encode_utf16().collect();
+                if slot::<unsafe extern "system" fn(*mut Obj, *const u16, *mut Obj, u32, u32, u32, f32, *const u16, *mut *mut Obj) -> Hr>(fac, 15)(
+                    fac, fam.as_ptr(), std::ptr::null_mut(), 400, 0, 5, 12.0, loc.as_ptr(), &mut fmt) >= 0 {
+                    if slot::<unsafe extern "system" fn(*mut Obj, *const u16, u32, *mut Obj, f32, f32, *mut *mut Obj) -> Hr>(fac, 18)(
+                        fac, fam.as_ptr(), 1, fmt, 100.0, 100.0, &mut lay) >= 0 {
+                        patch_vtbl(lay, 84, layout_axes as *const ());
+                        release(lay);
+                    }
+                    release(fmt);
+                }
+                let f2 = qi(fac, &IID_IDWRITEFACTORY2);
+                if !f2.is_null() {
+                    let mut b = std::ptr::null_mut();
+                    if slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(f2, 27)(f2, &mut b) >= 0 && !b.is_null() {
+                        patch_vtbl(b, 4, add_mappings as *const ());
+                        let mut fb = std::ptr::null_mut();
+                        if slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(b, 5)(b, &mut fb) >= 0 && !fb.is_null() {
+                            patch_fallback(fb);
+                            release(fb);
+                        }
+                        release(b);
+                    }
+                    let mut fb = std::ptr::null_mut();
+                    if slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(f2, 26)(f2, &mut fb) >= 0 && !fb.is_null() {
+                        patch_fallback(fb);
+                        release(fb);
+                    }
+                    release(f2);
+                }
+                let mut an = std::ptr::null_mut();
+                if slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(fac, 21)(fac, &mut an) >= 0 && !an.is_null() {
+                    add_interface(an, &[], IID_PRIVATE_ANALYZER, &PRIVATE_ANALYZER_VTBL.0);
+                    let a1 = qi(an, &IID_ANALYZER1);
+                    if !a1.is_null() {
+                        patch_vtbl(a1, 16, justification_opportunities as *const ());
+                        patch_vtbl(a1, 17, justify_advances as *const ());
+                        patch_vtbl(a1, 18, justified_glyphs as *const ());
+                        release(a1);
+                    }
+                    release(an);
+                }
+                release(fac);
+            });
+        }
+        hr
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{axes_to_wws, script_family, strong_direction};
+    #[test]
+    fn script_families() {
+        assert_eq!(script_family('ह' as u32), Some("Noto Sans Devanagari"));
+        assert_eq!(script_family('ਅ' as u32), Some("Noto Sans Gurmukhi"));
+        assert_eq!(script_family('آ' as u32), Some("Noto Sans Arabic"));
+        assert_eq!(script_family('한' as u32), Some("Noto Sans CJK KR"));
+        assert_eq!(script_family('a' as u32), None);
+        assert_eq!(script_family(0xfe0f), None);
+    }
+    fn w(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
+
+    #[test]
+    fn direction() {
+        assert_eq!(strong_direction(&w("  12, Hello")), Some(false));
+        assert_eq!(strong_direction(&w("(שלום) abc")), Some(true));
+        assert_eq!(strong_direction(&w("مرحبا")), Some(true));
+        assert_eq!(strong_direction(&w("123 !?")), None);
+        assert_eq!(strong_direction(&w("日本語")), Some(false));
+    }
+    fn t(s: &[u8; 4]) -> u32 { u32::from_le_bytes(*s) }
+
+    #[test]
+    fn axes() {
+        assert_eq!(axes_to_wws(&[]), (400, 5, 0));
+        assert_eq!(axes_to_wws(&[(t(b"wght"), 700.0), (t(b"wdth"), 100.0), (t(b"ital"), 0.0), (t(b"slnt"), 0.0)]), (700, 5, 0));
+        assert_eq!(axes_to_wws(&[(t(b"wght"), 349.6), (t(b"ital"), 1.0)]), (350, 5, 2));
+        assert_eq!(axes_to_wws(&[(t(b"wdth"), 75.0), (t(b"slnt"), -10.0)]), (400, 3, 1));
+        assert_eq!(axes_to_wws(&[(t(b"wdth"), 300.0)]), (400, 9, 0));
+        assert_eq!(t(b"wght"), 0x74686777);
+    }
+    #[test]
+    fn split_run_by_coverage() {
+        let t: Vec<u16> = "ab告白cd".encode_utf16().collect();
+        let latin = |c: u32| c < 0x80;
+        assert_eq!(super::split_run(&t, latin), (2, true));
+        assert_eq!(super::split_run(&t[2..], latin), (2, false));
+        let emoji: Vec<u16> = "😀x".encode_utf16().collect();
+        assert_eq!(super::split_run(&emoji, latin), (2, false));
+        assert_eq!(super::split_run(&[], latin), (0, true));
+        assert!(super::is_private_use(0xe712) && super::is_private_use(0x10278a) && !super::is_private_use(0x544a));
+        assert!(super::is_ignorable(0xfe0f) && super::is_ignorable(0x200d) && super::is_ignorable(0xe0101) && !super::is_ignorable(0x2699));
+    }
+}
