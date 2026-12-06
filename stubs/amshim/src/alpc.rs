@@ -289,3 +289,149 @@ pub unsafe extern "system" fn NtAlpcConnectPort(
     let Some(server) = s.ports.values().find(|p| p.kind == Kind::Connection && !want.is_empty() && p.name == want).cloned() else {
         return NAME_NOT_FOUND;
     };
+    let client = s.new_port(Kind::Client, Vec::new(), 0);
+    *lock(&client.conn) = Arc::downgrade(&server);
+    let id = s.id();
+    let mut req = if cmsg.is_null() { vec![0u8; HDR] } else { read_msg(cmsg) };
+    set_hdr(&mut req, LPC_CONNECTION_REQUEST, id);
+    let sync = (flags & SYNC_CONNECTION != 0).then(|| Arc::new(Slot::default()));
+    s.conns.insert(id, PendingConn { client: client.clone(), sync: sync.clone() });
+    drop(s);
+    server.push(Msg { bytes: req, ctx: 0 });
+    *out = client.h as _;
+    let Some(slot) = sync else { return OK };
+    let Some(reply) = wait_slot(&slot, deadline(timeout)) else {
+        st().conns.remove(&id);
+        return TIMEOUT;
+    };
+    let ty = (*(reply.as_ptr() as *const PortMessage)).ty;
+    put_msg(&reply, cmsg, len);
+    if ty == LPC_CONNECTION_REPLY { OK } else { CONNECTION_REFUSED }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn NtAlpcAcceptConnectPort(
+    out: *mut *mut c_void, conn: *mut c_void, _flags: u32, _oa: *const c_void, _pa: *const c_void, ctx: *mut c_void,
+    req: *mut PortMessage, _attrs: *mut u32, accept: u8,
+) -> Ntstatus {
+    if req.is_null() { return INVALID_PARAMETER; }
+    let id = (*req).msg_id;
+    let mut s = st();
+    let Some(pc) = s.conns.remove(&id) else { return PORT_DISCONNECTED };
+    let mut reply = read_msg(req);
+    let ty = if accept != 0 { LPC_CONNECTION_REPLY } else { LPC_CONNECTION_REFUSED };
+    set_hdr(&mut reply, ty, id);
+    if accept != 0 {
+        let sp = s.new_port(Kind::ServerComm, Vec::new(), ctx as usize);
+        *lock(&sp.peer) = Arc::downgrade(&pc.client);
+        *lock(&sp.conn) = s.ports.get(&(conn as usize)).map(Arc::downgrade).unwrap_or_default();
+        *lock(&pc.client.peer) = Arc::downgrade(&sp);
+        if !out.is_null() { *out = sp.h as _; }
+    } else if !out.is_null() {
+        *out = std::ptr::null_mut();
+    }
+    drop(s);
+    match pc.sync {
+        Some(slot) => fill(&slot, reply),
+        None => pc.client.push(Msg { bytes: reply, ctx: 0 }),
+    }
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn NtAlpcSendWaitReceivePort(
+    port: *mut c_void, flags: u32, smsg: *mut PortMessage, _sattr: *mut u32,
+    rmsg: *mut PortMessage, rlen: *mut usize, rattr: *mut u32, timeout: *const i64,
+) -> Ntstatus {
+    let Some(p) = lookup(port) else { return INVALID_HANDLE };
+    if !smsg.is_null() {
+        let id = (*smsg).msg_id;
+        let mut bytes = read_msg(smsg);
+        if id != 0 {
+            set_hdr(&mut bytes, LPC_REPLY, id);
+            if let Some(slot) = st().replies.remove(&id) { fill(&slot, bytes); }
+            if rmsg.is_null() { return OK; }
+        } else {
+            let (target, ctx) = match p.kind {
+                Kind::Client => (lock(&p.conn).upgrade(), lock(&p.peer).upgrade().map_or(0, |sp| sp.ctx)),
+                Kind::ServerComm => (lock(&p.peer).upgrade(), 0),
+                Kind::Connection => return OK,
+            };
+            if p.kind == Kind::Client && lock(&p.peer).upgrade().is_none() { return PORT_DISCONNECTED; }
+            let Some(target) = target else { return PORT_DISCONNECTED };
+            let sync = flags & MSGFLG_SYNC_REQUEST != 0;
+            let (slot, nid) = {
+                let mut s = st();
+                let nid = s.id();
+                let slot = sync.then(|| { let sl = Arc::new(Slot::default()); s.replies.insert(nid, sl.clone()); sl });
+                (slot, nid)
+            };
+            set_hdr(&mut bytes, if sync { LPC_REQUEST | LPC_CONTINUATION_REQUIRED } else { LPC_DATAGRAM }, nid);
+            (*smsg).msg_id = 0;
+            target.push(Msg { bytes, ctx });
+            if let Some(slot) = slot {
+                let Some(reply) = wait_slot(&slot, deadline(timeout)) else {
+                    st().replies.remove(&nid);
+                    return TIMEOUT;
+                };
+                return put_msg(&reply, rmsg, rlen);
+            }
+        }
+    }
+    if rmsg.is_null() { return OK; }
+    let dl = deadline(timeout);
+    let mut q = lock(&p.q);
+    loop {
+        if let Some(m) = q.front() {
+            if !rlen.is_null() && *rlen < m.bytes.len() { *rlen = m.bytes.len(); return BUFFER_TOO_SMALL; }
+            let m = q.pop_front().unwrap();
+            if q.is_empty() { ev::set(p.own, false); }
+            drop(q);
+            put_msg(&m.bytes, rmsg, rlen);
+            let c = attr_ptr(rattr, ATTR_CONTEXT) as *mut ContextAttr;
+            if !c.is_null() {
+                let mut s = st();
+                s.seq = s.seq.wrapping_add(1);
+                *c = ContextAttr { port_context: m.ctx, message_context: 0, sequence: s.seq, message_id: (*rmsg).msg_id, callback_id: 0 };
+                *rattr.add(1) |= ATTR_CONTEXT;
+            }
+            return OK;
+        }
+        match dl {
+            None => q = p.cv.wait(q).unwrap_or_else(|e| e.into_inner()),
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl { return TIMEOUT; }
+                q = p.cv.wait_timeout(q, dl - now).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn NtAlpcDisconnectPort(port: *mut c_void, _flags: u32) -> Ntstatus {
+    let Some(p) = lookup(port) else { return INVALID_HANDLE };
+    let peer = std::mem::take(&mut *lock(&p.peer)).upgrade();
+    if let Some(peer) = peer {
+        *lock(&peer.peer) = Weak::new();
+        peer.push(Msg { bytes: empty_msg(LPC_PORT_CLOSED, 0), ctx: p.ctx });
+    }
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn NtAlpcImpersonateClientOfPort(_port: *mut c_void, _msg: *mut c_void, _flags: u32) -> Ntstatus {
+    ev::impersonate_self();
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn NtAlpcQueryInformation(_port: *mut c_void, _class: u32, buf: *mut u8, len: u32, ret: *mut u32) -> Ntstatus {
+    if !buf.is_null() { std::ptr::write_bytes(buf, 0, len as usize); }
+    if !ret.is_null() { *ret = len; }
+    OK
+}
+
+#[cfg(test)]
+#[path = "alpc_tests.rs"]
+mod tests;
