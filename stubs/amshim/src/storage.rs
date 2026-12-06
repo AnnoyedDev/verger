@@ -328,3 +328,113 @@ unsafe extern "system" fn s_from_path(_: *mut Obj, path: *mut c_void, out: *mut 
     file_op((!p.is_empty()).then_some(p), out)
 }
 unsafe extern "system" fn s_from_uri(_: *mut Obj, uri: *mut Obj, out: *mut *mut Obj) -> Hr {
+    if uri.is_null() { return E_INVALIDARG; }
+    let u = qi(uri, &IID_URI);
+    if u.is_null() { return E_INVALIDARG; }
+    let mut h = std::ptr::null_mut();
+    slot::<unsafe extern "system" fn(*mut Obj, *mut *mut c_void) -> Hr>(u, 6)(u, &mut h);
+    release(u);
+    let s = hstring_to_string(h);
+    if !h.is_null() { WindowsDeleteString(h); }
+    let mut buf = [0u16; 520];
+    let n = GetModuleFileNameW(std::ptr::null_mut(), buf.as_mut_ptr(), 520) as usize;
+    let exe = String::from_utf16_lossy(&buf[..n]);
+    let root = exe.rsplit_once('\\').map_or("", |x| x.0);
+    file_op(crate::uri::app_uri_path(&s, root), out)
+}
+unsafe extern "system" fn s_unimpl<const S: usize>(_: *mut Obj) -> Hr {
+    crate::diag::trace(&format!("IStorageFileStatics slot {S} not implemented"));
+    E_NOTIMPL
+}
+static STATICS_VTBL: Vtbl<10> = Vtbl([
+    fac_qi as *const (), addref as *const (), release_static as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    s_from_path as *const (), s_from_uri as *const (), s_unimpl::<8> as *const (), s_unimpl::<9> as *const (),
+]);
+static STATICS: Obj = Obj { vtbl: STATICS_VTBL.0.as_ptr() };
+
+static WINE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+unsafe extern "system" fn fac_qi(_: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+    if *iid == IID_STATICS || *iid == IID_AGILE { *out = &STATICS as *const Obj as *mut Obj; return S_OK; }
+    let w = *WINE.get().unwrap_or(&0) as *mut Obj;
+    if w.is_null() { *out = std::ptr::null_mut(); return E_NOINTERFACE; }
+    slot::<unsafe extern "system" fn(*mut Obj, *const Guid, *mut *mut Obj) -> Hr>(w, 0)(w, iid, out)
+}
+
+pub unsafe fn factory(class: *mut c_void) -> *mut Obj {
+    WINE.get_or_init(|| wine_factory("windows.storage.dll", class) as usize);
+    &STATICS as *const Obj as *mut Obj
+}
+
+unsafe fn item_path(file: *mut Obj) -> Option<String> {
+    if file.is_null() { return None; }
+    let it = qi(file, &IID_STORAGE_ITEM);
+    if it.is_null() { return None; }
+    let mut h = std::ptr::null_mut();
+    let hr = slot::<unsafe extern "system" fn(*mut Obj, *mut *mut c_void) -> Hr>(it, 12)(it, &mut h);
+    release(it);
+    let p = hstring_to_string(h);
+    if !h.is_null() { WindowsDeleteString(h); }
+    (hr >= 0 && !p.is_empty()).then_some(p)
+}
+unsafe fn read_text(file: *mut Obj, encoding: i32, out: *mut *mut Obj) -> Hr {
+    if out.is_null() { return E_INVALIDARG; }
+    let text = match item_path(file) {
+        None => Err(E_INVALIDARG),
+        Some(p) => std::fs::read(&p).map(|b| crate::uri::decode_text(&b, encoding)).map_err(|_| NOT_FOUND),
+    };
+    *out = new_text_op(text);
+    S_OK
+}
+unsafe extern "system" fn io_read(_: *mut Obj, file: *mut Obj, out: *mut *mut Obj) -> Hr { read_text(file, 0, out) }
+unsafe extern "system" fn io_read_enc(_: *mut Obj, file: *mut Obj, enc: i32, out: *mut *mut Obj) -> Hr { read_text(file, enc, out) }
+unsafe fn write_file(file: *mut Obj, bytes: &[u8], append: bool, out: *mut *mut Obj) -> Hr {
+    if out.is_null() { return E_INVALIDARG; }
+    let r = match item_path(file) {
+        None => Err(E_INVALIDARG),
+        Some(p) => {
+            use std::io::Write;
+            std::fs::OpenOptions::new().write(true).create(true).append(append).truncate(!append).open(&p).and_then(|mut f| f.write_all(bytes)).map_err(io_hr)
+        }
+    };
+    *out = new_action(r.err().unwrap_or(S_OK));
+    S_OK
+}
+unsafe extern "system" fn io_write(_: *mut Obj, file: *mut Obj, text: *mut c_void, out: *mut *mut Obj) -> Hr { write_file(file, &crate::codec::string_to_binary(&hstring_to_string(text), 0), false, out) }
+unsafe extern "system" fn io_write_enc(_: *mut Obj, file: *mut Obj, text: *mut c_void, enc: i32, out: *mut *mut Obj) -> Hr { write_file(file, &crate::codec::string_to_binary(&hstring_to_string(text), enc), false, out) }
+unsafe extern "system" fn io_append(_: *mut Obj, file: *mut Obj, text: *mut c_void, out: *mut *mut Obj) -> Hr { write_file(file, &crate::codec::string_to_binary(&hstring_to_string(text), 0), true, out) }
+unsafe extern "system" fn io_append_enc(_: *mut Obj, file: *mut Obj, text: *mut c_void, enc: i32, out: *mut *mut Obj) -> Hr { write_file(file, &crate::codec::string_to_binary(&hstring_to_string(text), enc), true, out) }
+unsafe extern "system" fn io_read_buffer(_: *mut Obj, file: *mut Obj, out: *mut *mut Obj) -> Hr {
+    if out.is_null() { return E_INVALIDARG; }
+    *out = match item_path(file).map(|p| std::fs::read(&p)) {
+        Some(Ok(b)) => new_op(IID_OP_BUFFER, crate::crypto::new_buffer(&b), S_OK),
+        Some(Err(e)) => new_op(IID_OP_BUFFER, std::ptr::null_mut(), io_hr(e)),
+        None => new_op(IID_OP_BUFFER, std::ptr::null_mut(), E_INVALIDARG),
+    };
+    S_OK
+}
+unsafe extern "system" fn io_write_buffer(_: *mut Obj, file: *mut Obj, buf: *mut Obj, out: *mut *mut Obj) -> Hr {
+    write_file(file, &crate::crypto::read_buffer(buf).unwrap_or_default(), false, out)
+}
+unsafe extern "system" fn io_write_bytes(_: *mut Obj, file: *mut Obj, n: u32, bytes: *const u8, out: *mut *mut Obj) -> Hr {
+    let b = if bytes.is_null() { &[][..] } else { std::slice::from_raw_parts(bytes, n as usize) };
+    write_file(file, b, false, out)
+}
+unsafe extern "system" fn io_unimpl<const S: usize>(_: *mut Obj) -> Hr {
+    crate::diag::trace(&format!("IFileIOStatics slot {S} not implemented"));
+    E_NOTIMPL
+}
+unsafe extern "system" fn io_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+    let i = *iid;
+    if i == IID_IUNKNOWN || i == IID_IINSPECTABLE || i == IID_FILEIO_STATICS || i == IID_AGILE { *out = o; return S_OK; }
+    trace_iid("FileIO factory", &i);
+    *out = std::ptr::null_mut();
+    E_NOINTERFACE
+}
+static FILEIO_VTBL: Vtbl<21> = Vtbl([
+    io_qi as *const (), addref as *const (), release_static as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    io_read as *const (), io_read_enc as *const (), io_write as *const (), io_write_enc as *const (), io_append as *const (),
+    io_append_enc as *const (), io_unimpl::<12> as *const (), io_unimpl::<13> as *const (), io_unimpl::<14> as *const (), io_unimpl::<15> as *const (),
+    io_unimpl::<16> as *const (), io_unimpl::<17> as *const (), io_read_buffer as *const (), io_write_buffer as *const (), io_write_bytes as *const (),
+]);
+static FILEIO: Obj = Obj { vtbl: FILEIO_VTBL.0.as_ptr() };
+pub fn fileio_factory() -> *mut Obj { &FILEIO as *const Obj as *mut Obj }
