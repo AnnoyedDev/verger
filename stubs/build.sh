@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 S="$(cd "$(dirname "$0")" && pwd)"
+export PATH="$S/../wine/bin:$PATH"
 SYS="$S/../prefix/drive_c/windows/system32"
 CC="x86_64-w64-mingw32-gcc -O2 -shared -s"
 cd "$S"

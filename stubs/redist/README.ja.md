@@ -4,6 +4,8 @@
 
 `build.sh` はこのフォルダーから Microsoft のコンポーネントを 3 つ Wine プレフィックスにコピーします。私には再配布できないので、自分がどこから入手したか、なぜ必要なのかをここにまとめておきます。
 
+これらはすべて `../../setup.sh` が取得・検証します。以下は、スクリプトが実際に実行しているコマンドです。
+
 ## `d3dcompiler_47.dll`
 
 WinUI のコンポジター（`dwmcorei.dll`）は、起動時に `D3DCreateFunctionLinkingGraph` と `D3DCreateLinker` でピクセルシェーダーをリンクします。Wine 内蔵の DLL はどちらにも `E_NOTIMPL` を返すため、私は winetricks と同じく、64 ビット版 Firefox 62.0.3 のインストーラーから Microsoft の DLL を取り出しました。
@@ -29,4 +31,14 @@ python3 ../segoe.py selawik fonts
 
 ## `vcrt/*.dll`
 
-x64 版 Visual C++ 2015–2022 ランタイム（`vcruntime140.dll`、`vcruntime140_1.dll`、`msvcp140*.dll`）です。私は自分の Windows の `Windows\System32` からコピーしました。Wine 内蔵の `vcruntime140_1` は AMP.Services の C++ `catch` ブロックの中でクラッシュするので、`env.sh` がこちらを優先して読み込みます。
+x64 版 Visual C++ 2015–2022 ランタイム（`vcruntime140.dll`、`vcruntime140_1.dll`、`msvcp140*.dll`）です。Wine 内蔵の `vcruntime140_1` は AMP.Services の C++ `catch` ブロックの中でクラッシュするので、`env.sh` がこちらを優先して読み込みます。私は Microsoft 公式のインストーラーを実行せずに、中身だけを取り出しています。
+
+```sh
+curl -LO https://aka.ms/vs/17/release/vc_redist.x64.exe
+cabextract -d outer vc_redist.x64.exe
+for c in outer/*; do cabextract -d inner "$c"; done
+mkdir -p vcrt
+for f in vcruntime140 vcruntime140_1 msvcp140 msvcp140_1 msvcp140_2 msvcp140_atomic_wait msvcp140_codecvt_ids; do
+  cp inner/$f.dll_amd64 vcrt/$f.dll
+done
+```

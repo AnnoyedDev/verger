@@ -18,6 +18,7 @@ logs/
 recordings/
 *.log
 try.sh
+.setup-downloads/
 
 wine/
 target/

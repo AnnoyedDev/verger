@@ -4,6 +4,8 @@
 
 `build.sh` copies three Microsoft components from this folder into the Wine prefix. I can't ship them, so here is where I got mine and why each one is needed.
 
+`../../setup.sh` downloads and checks all of this for you; the commands below are what it runs.
+
 ## `d3dcompiler_47.dll`
 
 The WinUI compositor (`dwmcorei.dll`) links its pixel shaders at run time with `D3DCreateFunctionLinkingGraph` and `D3DCreateLinker`, and Wine's built-in DLL returns `E_NOTIMPL` for both. I extracted Microsoft's DLL from the 64-bit Firefox 62.0.3 installer, the same source winetricks uses:
@@ -29,4 +31,14 @@ python3 ../segoe.py selawik fonts
 
 ## `vcrt/*.dll`
 
-These are the x64 Visual C++ 2015–2022 runtime files (`vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140*.dll`). I copied them from `Windows\System32` on my own Windows install. Wine's built-in `vcruntime140_1` crashes inside the C++ `catch` blocks of AMP.Services, so `env.sh` loads these first.
+These are the x64 Visual C++ 2015–2022 runtime files (`vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140*.dll`). Wine's built-in `vcruntime140_1` crashes inside the C++ `catch` blocks of AMP.Services, so `env.sh` loads these first. I unpack them from Microsoft's official installer without running it:
+
+```sh
+curl -LO https://aka.ms/vs/17/release/vc_redist.x64.exe
+cabextract -d outer vc_redist.x64.exe
+for c in outer/*; do cabextract -d inner "$c"; done
+mkdir -p vcrt
+for f in vcruntime140 vcruntime140_1 msvcp140 msvcp140_1 msvcp140_2 msvcp140_atomic_wait msvcp140_codecvt_ids; do
+  cp inner/$f.dll_amd64 vcrt/$f.dll
+done
+```

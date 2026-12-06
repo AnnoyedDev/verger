@@ -12,29 +12,58 @@ Windows 版 Apple Music を、Wine を使って Linux で。
 
 </div>
 
-> 非公式プロジェクトで、Apple・Microsoft とは関係ありません。両社のコードは含まれていないので、アプリ本体はご自身で用意してください。
+> 非公式プロジェクトで、Apple・Microsoft とは関係ありません。両社のコードは含まれていません。アプリ本体はご自身で用意していただき、それ以外はセットアップスクリプトが公式の配布元から取得します。
 
 ## できること・できないこと
 
-サインインからライブラリ、非公開プレイリスト、検索、ラジオ、曲の再生（ロスレス ALAC を含む）まで使えます。歌詞、再生キュー、音量、設定画面、ウィンドウのサイズ変更、マウスホイールも動きます。Noto フォントがあれば、日本語などの曲名も正しく表示されます。
+サインインからライブラリ、非公開プレイリスト、検索、ラジオ、曲の再生（ロスレス ALAC を含む）まで使えます。歌詞、再生キュー、音量、設定画面、ウィンドウのサイズ変更、マウスホイールも動き、日本語などの曲名も正しく表示されます。
 
-まだ動かないのは、右クリックメニュー、ダブルクリックでの再生、プログレスバーでのシーク、ミニプレーヤー、メディアキー、アニメーションするアートワーク、ウィンドウボタンのホバー色、なめらかなスクロールです。
+まだ動かないのは、初回起動時の「利用規約に同意」画面（代わりにスクリプトが同意を記録します）、右クリックメニュー、ダブルクリックでの再生、プログレスバーでのシーク、ミニプレーヤー、メディアキー、アニメーションするアートワーク、ウィンドウボタンのホバー色、なめらかなスクロールです。
 
-## 仕組み
+## インストール
 
-アプリが必要とする WinRT・WinUI 3・DirectComposition の一部が Wine にはありません。その穴を Rust 製の `stubs/amshim` が埋めます。Wine で正しく動かないインポートは `stubs/pkgshim.c` が差し替え（一覧は `stubs/missing.h`）、アプリが読み込むだけで使わない WinRT クラスは `stubs/gen.py` が空の実装として生成します。メモリ上のパッチはアプリのバージョン 1.1540.23041.0 専用で、書き込む前にバイト列を確かめ、別のビルドには手を出しません。
+### 1. アプリを入手する
 
-## セットアップ
+必要なのは Microsoft Store 版 Apple Music のパッケージ、バージョン **1.1540.23041.0**（製品 ID `9PFHDD62MXS1`）です。Windows なら Store がダウンロードしてくれます。Linux からは、store.rg-adguard.net などのサイトに製品 ID を入れると、Microsoft のサーバーへの直接リンクが表示されます。`AppleInc.AppleMusicWin_1.1540.23041.0_neutral_~_nzyj5cx40ttqa.msixbundle` のような名前のファイルを選んでください。
 
-用意するもの：`wine/` に入れた wine-tkg 11.18（staging、ntsync）、`x86_64-pc-windows-gnu` ターゲット付きの Rust、mingw-w64、`widl`、`fontTools` 入りの Python 3、ご自身の `AppleMusic.msixbundle`（1.1540.23041.0）、そして [`stubs/redist/README.ja.md`](stubs/redist/README.ja.md) で説明している Microsoft のファイル 3 種類。
+ほかのバージョンでも起動はしますが、メモリ上のパッチが適用されないため、マウスホイールや再生中の終了がうまく動かない可能性があります。
+
+### 2. スクリプトを実行する
 
 ```sh
-mkdir bundle app
-unzip AppleMusic.msixbundle -d bundle
-unzip bundle/MusicPackage_*_x64.msix -d app
-./env.sh wineboot -i
-stubs/build.sh
+git clone https://github.com/AnnoyedDev/verger
+cd verger
+./setup.sh ~/ダウンロード/AppleInc.AppleMusicWin_1.1540.23041.0_neutral_~_nzyj5cx40ttqa.msixbundle
 ```
+
+スクリプトはすべてを一度に行います。終わった手順は飛ばすので、何度実行しても大丈夫です。中身は次のとおりです。
+
+1. ディストリビューションのパッケージマネージャーでビルドツールとライブラリを入れる（`sudo` を求められます）
+2. Wine 11.18 staging-tkg（[Kron4ek](https://github.com/Kron4ek/Wine-Builds) 版、チェックサム固定）を `wine/` にダウンロードする
+3. アプリを `app/` に展開する
+4. [`stubs/redist/README.ja.md`](stubs/redist/README.ja.md) で説明している Microsoft のコンポーネント 3 種類を取得する
+5. Wine プレフィックスを作り、シムをビルドし、WebView2 を入れる
+6. アプリ側の同意画面はクラッシュするため、[Apple の利用規約](https://www.apple.com/legal/internet-services/itunes/)に同意するかをここで尋ねる
+
+ディスクの空きは 2 GB ほど必要です。
+
+### ディストリビューション別
+
+**Arch Linux 系**：準備は不要で、スクリプトが `pacman` を使います。`rust` パッケージが入っている場合は、`rustup` への置き換えを承認してください。
+
+**Debian・Ubuntu 系**：こちらも準備は不要で、`apt` を使います。`rustup` パッケージがないリリースでは、rustup.rs から入れます。
+
+**NixOS**：`setup.sh`、`env.sh`、`apple-music.sh` は `shell.nix` の FHS 環境に自動で入ります。`configuration.nix` に次を追加して `sudo nixos-rebuild switch` を実行してください。
+
+```nix
+boot.kernelModules = [ "ntsync" ];
+services.udev.extraRules = ''KERNEL=="ntsync", MODE="0666"'';
+services.pipewire = { enable = true; pulse.enable = true; };
+hardware.graphics.enable = true;
+fonts.packages = with pkgs; [ noto-fonts noto-fonts-cjk-sans ];
+```
+
+**その他のディストリビューション**：`rustup`、x86_64 向け MinGW-w64 クロスコンパイラ（gcc・binutils・winpthreads）、fontTools 入りの Python 3、`unzip`、`7z`、`cabextract`、`curl`、`xz`、`pactl`、Noto フォント、Wine が使うライブラリ（freetype、fontconfig、gnutls、Vulkan ローダー、Wayland、xkbcommon、PulseAudio、ALSA、Mesa）に相当するものを入れてから、`./setup.sh --no-deps <msixbundle>` を実行します。
 
 ## 使い方
 
@@ -43,9 +72,27 @@ stubs/build.sh
 ./env.sh wineserver -k      # 終了（固まったときもこれで復帰）
 ```
 
-ログは `logs/` に残ります。アカウント関連の情報が入っているので、人に渡す前に中身を確認してください。`./record-audio.sh` を使うと、再生中の音を FLAC で `recordings/` に録音でき、Spek などで音質を確かめられます。
+ログは `logs/` に残ります。アカウント関連の情報が入っているので、人に渡す前に中身を確認してください。`./record-audio.sh` を使うと再生中の音を FLAC で `recordings/` に録音でき、Spek などで音質を確かめられます。
 
-開発者向け：テストは `cd stubs/amshim && cargo test --lib --target x86_64-unknown-linux-gnu`、詳しいトレースは `AMSHIM_TRACE=1` で出せます。
+アンインストールはフォルダーを消すだけです。Apple のセッションも含め、すべてその中にあります。
+
+## 困ったときは
+
+| 症状 | 対処 |
+| --- | --- |
+| 起動直後にクラッシュし、ログが `LicenseAgreementControl` のあと `c0000602` で終わる | 利用規約が未同意です。`./setup.sh` をもう一度実行して `y` と答えてください |
+| ウィンドウが固まった | `./env.sh wineserver -k` のあと、もう一度起動 |
+| 音が出ない | PipeWire か PulseAudio が動いているか確認（`pactl info`） |
+| アジア圏の曲名が四角になる | Noto CJK フォントを入れる |
+| `setup.sh` がチェックサムエラーで止まる | `.setup-downloads/` を消して再実行 |
+
+`err:combase:RoGetActivationFactory Failed to find library` や `Wayland compositor doesn't support` といった行は、Wine がいつも出すもので問題ありません。
+
+## 仕組み
+
+アプリが必要とする WinRT・WinUI 3・DirectComposition の一部が Wine にはありません。その穴を Rust 製の `stubs/amshim` が埋めます。Wine で正しく動かないインポートは `stubs/pkgshim.c` が差し替え（一覧は `stubs/missing.h`）、アプリが開くだけで使わない WinRT クラスは `stubs/gen.py` が空の実装として生成します。メモリ上のパッチはバージョン 1.1540.23041.0 の DLL 専用で、書き込む前にバイト列を確かめます。
+
+開発者向け：`stubs/build.sh` でシムを再ビルド・再インストール、`cd stubs/amshim && cargo test --lib --target x86_64-unknown-linux-gnu` でテスト、`AMSHIM_TRACE=1` で詳しいトレースを出せます。
 
 ## ライセンス
 
