@@ -270,3 +270,275 @@ unsafe extern "system" fn h_typed<const K: usize, const N: usize>(o: *mut Obj, o
 unsafe extern "system" fn ty_parse_add(o: *mut Obj, v: *mut c_void) -> Hr {
     let t = d::<Typed, 0>(o);
     let (name, _, sep) = TYPED[t.idx];
+    let Some(h) = ours::<Headers>(t.headers.0, T_HEADERS) else { return E_FAIL };
+    let v = hstring_to_string(v);
+    let mut l = h.list.lock().unwrap();
+    match l.iter_mut().find(|e| e.0.eq_ignore_ascii_case(name)) {
+        Some(e) => { e.1.push_str(sep); e.1.push_str(&v); }
+        None => l.push((name.to_string(), v)),
+    }
+    S_OK
+}
+unsafe extern "system" fn ty_try_parse_add(o: *mut Obj, v: *mut c_void, r: *mut u8) -> Hr { *r = (ty_parse_add(o, v) >= 0) as u8; S_OK }
+unsafe extern "system" fn ty_str(o: *mut Obj, out: *mut *mut c_void) -> Hr {
+    let t = d::<Typed, 1>(o);
+    let v = ours::<Headers>(t.headers.0, T_HEADERS).and_then(|h| hc::get(&h.list.lock().unwrap(), TYPED[t.idx].0).map(str::to_string));
+    *out = hs(&v.unwrap_or_default());
+    S_OK
+}
+static TYPED_VT: Vtbl<8> = vt!(8, Typed, 0; ty_parse_add, ty_try_parse_add);
+const IID_REF_TIMESPAN: Guid = g(0x604d0c4c, 0x91de, 0x5c2a, [0x93, 0x5f, 0x36, 0x2f, 0x13, 0xea, 0xf8, 0x00]);
+static REF_TS_IIDS: [(Guid, usize); 1] = [(IID_REF_TIMESPAN, 0)];
+const DIRECTIVES: [&str; 4] = ["max-age", "max-stale", "min-fresh", "s-maxage"];
+unsafe extern "system" fn cc_dur_get<const I: usize>(o: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let secs = ty_parts(d::<Typed, 0>(o)).iter().filter_map(|p| p.split_once('=')).find(|(n, _)| n.trim().eq_ignore_ascii_case(DIRECTIVES[I]))
+        .and_then(|(_, v)| v.trim().trim_matches('"').parse::<u64>().ok());
+    *out = secs.map_or(std::ptr::null_mut(), |s| make(T_REF, &[REF_VT.0.as_ptr()], &REF_TS_IIDS, s * 10_000_000));
+    S_OK
+}
+unsafe extern "system" fn cc_dur_put<const I: usize>(o: *mut Obj, v: *mut Obj) -> Hr {
+    let t = d::<Typed, 0>(o);
+    let Some(h) = ours::<Headers>(t.headers.0, T_HEADERS) else { return E_FAIL };
+    let mut parts: Vec<String> = ty_parts(t).into_iter().filter(|p| !p.split('=').next().unwrap_or("").trim().eq_ignore_ascii_case(DIRECTIVES[I])).collect();
+    let mut ticks = 0i64;
+    if !v.is_null() && slot::<unsafe extern "system" fn(*mut Obj, *mut i64) -> Hr>(v, 6)(v, &mut ticks) >= 0 { parts.push(format!("{}={}", DIRECTIVES[I], ticks / 10_000_000)); }
+    let mut l = h.list.lock().unwrap();
+    if parts.is_empty() { hc::remove(&mut l, TYPED[t.idx].0); } else { hc::set(&mut l, TYPED[t.idx].0, &parts.join(", ")); }
+    S_OK
+}
+static TYPED_CACHE_VT: Vtbl<16> = vt!(16, Typed, 0; cc_dur_get::<0>, cc_dur_put::<0>, cc_dur_get::<1>, cc_dur_put::<1>, cc_dur_get::<2>, cc_dur_put::<2>, cc_dur_get::<3>, cc_dur_put::<3>, ty_parse_add, ty_try_parse_add);
+static TYPED_STR_VT: Vtbl<7> = vt!(7, Typed, 1; ty_str);
+unsafe fn ty_parts(t: &Typed) -> Vec<String> {
+    ours::<Headers>(t.headers.0, T_HEADERS).and_then(|h| hc::get(&h.list.lock().unwrap(), TYPED[t.idx].0).map(|v| v.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect())).unwrap_or_default()
+}
+const IID_NAME_VALUE: Guid = g(0xd8ba7463, 0x5b9a, 0x4d1b, [0x93, 0xf9, 0xaa, 0x5b, 0x44, 0xec, 0xfd, 0xdf]);
+const T_NAMEVALUE: u32 = 20;
+static NV_IIDS: [(Guid, usize); 2] = [(IID_NAME_VALUE, 0), (IID_STRINGABLE, 1)];
+struct NameValue { name: String, value: Mutex<String> }
+unsafe extern "system" fn nv_name(o: *mut Obj, out: *mut *mut c_void) -> Hr { *out = hs(&d::<NameValue, 0>(o).name); S_OK }
+unsafe extern "system" fn nv_get(o: *mut Obj, out: *mut *mut c_void) -> Hr { *out = hs(&d::<NameValue, 0>(o).value.lock().unwrap()); S_OK }
+unsafe extern "system" fn nv_put(o: *mut Obj, v: *mut c_void) -> Hr { *d::<NameValue, 0>(o).value.lock().unwrap() = hstring_to_string(v); S_OK }
+unsafe extern "system" fn nv_str(o: *mut Obj, out: *mut *mut c_void) -> Hr {
+    let nv = d::<NameValue, 1>(o);
+    let v = nv.value.lock().unwrap();
+    *out = hs(&if v.is_empty() { nv.name.clone() } else { format!("{}={}", nv.name, v) });
+    S_OK
+}
+static NV_VT: Vtbl<9> = vt!(9, NameValue, 0; nv_name, nv_get, nv_put);
+static NV_STR_VT: Vtbl<7> = vt!(7, NameValue, 1; nv_str);
+unsafe extern "system" fn tv_get_at(o: *mut Obj, i: u32, out: *mut *mut Obj) -> Hr {
+    let parts = ty_parts(d::<Typed, 2>(o));
+    let Some(p) = parts.get(i as usize) else { *out = std::ptr::null_mut(); return E_BOUNDS };
+    let (n, v) = p.split_once('=').unwrap_or((p, ""));
+    *out = make(T_NAMEVALUE, &[NV_VT.0.as_ptr(), NV_STR_VT.0.as_ptr()], &NV_IIDS, NameValue { name: n.trim().to_string(), value: Mutex::new(v.trim().trim_matches('"').to_string()) });
+    S_OK
+}
+unsafe extern "system" fn tv_size(o: *mut Obj, n: *mut u32) -> Hr { *n = ty_parts(d::<Typed, 2>(o)).len() as u32; S_OK }
+unsafe extern "system" fn tv_clear(o: *mut Obj) -> Hr {
+    let t = d::<Typed, 2>(o);
+    if let Some(h) = ours::<Headers>(t.headers.0, T_HEADERS) { hc::remove(&mut h.list.lock().unwrap(), TYPED[t.idx].0); }
+    S_OK
+}
+unsafe extern "system" fn tv_append(o: *mut Obj, item: *mut Obj) -> Hr {
+    let v = to_string(item);
+    if v.is_empty() { crate::diag::trace("http: Cache-Control Append of an unprintable value"); return S_OK; }
+    let h = HString::new(&v);
+    ty_parse_add(face(com::<Typed, 2>(o), 0), h.0)
+}
+static TYPED_VEC_VT: Vtbl<18> = vt!(18, Typed, 2; tv_get_at, tv_size, nyi::<1808>, nyi::<1809>, nyi::<1810>, nyi::<1811>, nyi::<1812>, tv_append, nyi::<1814>, tv_clear, nyi::<1816>, nyi::<1817>);
+
+static REQ_HDR_VT: Vtbl<35> = vt!(35, Headers, 0;
+    h_typed::<0, 0>, h_typed::<0, 1>, h_typed::<0, 2>, nyi::<709>, h_put_authorization, h_typed::<0, 3>, h_typed::<0, 4>, h_typed::<0, 5>, nyi::<714>, nyi::<715>,
+    h_typed::<0, 6>, nyi::<717>, nyi::<718>, nyi::<719>, nyi::<720>, nyi::<721>, nyi::<722>, nyi::<723>, nyi::<724>, nyi::<725>,
+    nyi::<726>, nyi::<727>, nyi::<728>, nyi::<729>, nyi::<730>, h_typed::<0, 7>, h_typed::<0, 8>, h_append, h_try_append);
+static RESP_HDR_VT: Vtbl<22> = vt!(22, Headers, 0;
+    nyi::<756>, nyi::<757>, h_typed::<0, 9>, h_typed::<0, 3>, h_typed::<0, 4>, nyi::<761>, nyi::<762>, nyi::<763>, nyi::<764>, h_typed::<0, 10>,
+    nyi::<766>, nyi::<767>, h_typed::<0, 7>, h_typed::<0, 11>, h_append, h_try_append);
+static CONTENT_HDR_VT: Vtbl<26> = vt!(26, Headers, 0;
+    nyi::<806>, nyi::<807>, h_typed::<0, 12>, h_typed::<0, 13>, h_get_content_length, h_put_content_length, nyi::<812>, nyi::<813>, nyi::<814>, nyi::<815>,
+    h_get_content_range, nyi::<817>, h_get_content_type, h_put_content_type, nyi::<820>, nyi::<821>, nyi::<822>, nyi::<823>, h_append, h_try_append);
+unsafe extern "system" fn m_lookup(o: *mut Obj, k: *mut c_void, v: *mut *mut c_void) -> Hr {
+    match hc::get(&d::<Headers, 1>(o).list.lock().unwrap(), &hstring_to_string(k)) {
+        Some(s) => { *v = hs(s); S_OK }
+        None => { *v = std::ptr::null_mut(); E_BOUNDS }
+    }
+}
+unsafe extern "system" fn m_size(o: *mut Obj, n: *mut u32) -> Hr { *n = d::<Headers, 1>(o).list.lock().unwrap().len() as u32; S_OK }
+unsafe extern "system" fn m_haskey(o: *mut Obj, k: *mut c_void, r: *mut u8) -> Hr { *r = hc::get(&d::<Headers, 1>(o).list.lock().unwrap(), &hstring_to_string(k)).is_some() as u8; S_OK }
+unsafe extern "system" fn m_insert(o: *mut Obj, k: *mut c_void, v: *mut c_void, replaced: *mut u8) -> Hr {
+    *replaced = hc::set(&mut d::<Headers, 1>(o).list.lock().unwrap(), &hstring_to_string(k), &hstring_to_string(v)) as u8;
+    S_OK
+}
+unsafe extern "system" fn m_remove(o: *mut Obj, k: *mut c_void) -> Hr {
+    if hc::remove(&mut d::<Headers, 1>(o).list.lock().unwrap(), &hstring_to_string(k)) { S_OK } else { E_BOUNDS }
+}
+unsafe extern "system" fn m_clear(o: *mut Obj) -> Hr { d::<Headers, 1>(o).list.lock().unwrap().clear(); S_OK }
+static MAP_VT: Vtbl<13> = vt!(13, Headers, 1; m_lookup, m_size, m_haskey, nyi::<909>, m_insert, m_remove, m_clear);
+unsafe extern "system" fn it_first(o: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let list = d::<Headers, 2>(o).list.lock().unwrap().clone();
+    *out = make(T_ITER, &[ITER_VT.0.as_ptr()], &ITER_IIDS, Iter { list, pos: AtomicU32::new(0) });
+    S_OK
+}
+static ITERABLE_VT: Vtbl<7> = vt!(7, Headers, 2; it_first);
+unsafe extern "system" fn h_tostring(o: *mut Obj, out: *mut *mut c_void) -> Hr {
+    let s: String = d::<Headers, 3>(o).list.lock().unwrap().iter().map(|(n, v)| format!("{n}: {v}\r\n")).collect();
+    *out = hs(&s);
+    S_OK
+}
+static HDR_STR_VT: Vtbl<7> = vt!(7, Headers, 3; h_tostring);
+
+struct Iter { list: Vec<(String, String)>, pos: AtomicU32 }
+static ITER_IIDS: [(Guid, usize); 1] = [(IID_ITERATOR_KV, 0)];
+unsafe fn kv(k: &str, v: &str) -> *mut Obj { make(T_KV, &[KV_VT.0.as_ptr()], &KV_IIDS, (k.to_string(), v.to_string())) }
+unsafe extern "system" fn i_current(o: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let it = d::<Iter, 0>(o);
+    match it.list.get(it.pos.load(Ordering::Relaxed) as usize) { Some((k, v)) => { *out = kv(k, v); S_OK } None => { *out = std::ptr::null_mut(); E_BOUNDS } }
+}
+unsafe extern "system" fn i_has(o: *mut Obj, r: *mut u8) -> Hr { let it = d::<Iter, 0>(o); *r = ((it.pos.load(Ordering::Relaxed) as usize) < it.list.len()) as u8; S_OK }
+unsafe extern "system" fn i_next(o: *mut Obj, r: *mut u8) -> Hr {
+    let it = d::<Iter, 0>(o);
+    let p = (it.pos.load(Ordering::Relaxed) as usize + 1).min(it.list.len());
+    it.pos.store(p as u32, Ordering::Relaxed);
+    *r = (p < it.list.len()) as u8;
+    S_OK
+}
+unsafe extern "system" fn i_many(o: *mut Obj, cap: u32, items: *mut *mut Obj, n: *mut u32) -> Hr {
+    let it = d::<Iter, 0>(o);
+    let start = it.pos.load(Ordering::Relaxed) as usize;
+    let take: Vec<_> = it.list.iter().skip(start).take(cap as usize).collect();
+    for (i, (k, v)) in take.iter().enumerate() { *items.add(i) = kv(k, v); }
+    it.pos.store((start + take.len()) as u32, Ordering::Relaxed);
+    *n = take.len() as u32;
+    S_OK
+}
+static ITER_VT: Vtbl<10> = vt!(10, Iter, 0; i_current, i_has, i_next, i_many);
+static KV_IIDS: [(Guid, usize); 1] = [(IID_KV_SS, 0)];
+unsafe extern "system" fn kv_key(o: *mut Obj, out: *mut *mut c_void) -> Hr { *out = hs(&d::<(String, String), 0>(o).0); S_OK }
+unsafe extern "system" fn kv_value(o: *mut Obj, out: *mut *mut c_void) -> Hr { *out = hs(&d::<(String, String), 0>(o).1); S_OK }
+static KV_VT: Vtbl<8> = vt!(8, (String, String), 0; kv_key, kv_value);
+static REF_IIDS: [(Guid, usize); 1] = [(IID_REF_U64, 0)];
+unsafe extern "system" fn ref_value(o: *mut Obj, v: *mut u64) -> Hr { *v = *d::<u64, 0>(o); S_OK }
+static REF_VT: Vtbl<7> = vt!(7, u64, 0; ref_value);
+
+struct Value { cred: bool, a: Mutex<String>, b: Mutex<String> }
+static MEDIA_IIDS: [(Guid, usize); 2] = [(IID_MEDIA, 0), (IID_STRINGABLE, 1)];
+static CRED_IIDS: [(Guid, usize); 2] = [(IID_CRED, 0), (IID_STRINGABLE, 1)];
+unsafe fn new_media(s: &str) -> *mut Obj {
+    let (m, c) = hc::parse_media(s);
+    make(T_VALUE, &[MEDIA_VT.0.as_ptr(), VALUE_STR_VT.0.as_ptr()], &MEDIA_IIDS, Value { cred: false, a: Mutex::new(m), b: Mutex::new(c) })
+}
+unsafe fn new_cred(scheme: String, token: String) -> *mut Obj {
+    make(T_VALUE, &[CRED_VT.0.as_ptr(), VALUE_STR_VT.0.as_ptr()], &CRED_IIDS, Value { cred: true, a: Mutex::new(scheme), b: Mutex::new(token) })
+}
+unsafe extern "system" fn v_get_b(o: *mut Obj, out: *mut *mut c_void) -> Hr { *out = hs(&d::<Value, 0>(o).b.lock().unwrap()); S_OK }
+unsafe extern "system" fn v_put_b(o: *mut Obj, v: *mut c_void) -> Hr { *d::<Value, 0>(o).b.lock().unwrap() = hstring_to_string(v); S_OK }
+unsafe extern "system" fn v_get_a(o: *mut Obj, out: *mut *mut c_void) -> Hr { *out = hs(&d::<Value, 0>(o).a.lock().unwrap()); S_OK }
+unsafe extern "system" fn v_put_a(o: *mut Obj, v: *mut c_void) -> Hr { *d::<Value, 0>(o).a.lock().unwrap() = hstring_to_string(v); S_OK }
+static MEDIA_VT: Vtbl<11> = vt!(11, Value, 0; v_get_b, v_put_b, v_get_a, v_put_a, nyi::<1010>);
+static CRED_VT: Vtbl<9> = vt!(9, Value, 0; nyi::<1106>, v_get_a, v_get_b);
+unsafe extern "system" fn v_tostring(o: *mut Obj, out: *mut *mut c_void) -> Hr {
+    let v = d::<Value, 1>(o);
+    let (a, b) = (v.a.lock().unwrap().clone(), v.b.lock().unwrap().clone());
+    *out = hs(&if v.cred { if b.is_empty() { a } else { format!("{a} {b}") } } else { hc::format_media(&a, &b) });
+    S_OK
+}
+static VALUE_STR_VT: Vtbl<7> = vt!(7, Value, 1; v_tostring);
+
+static METHOD_IIDS: [(Guid, usize); 2] = [(IID_METHOD, 0), (IID_STRINGABLE, 1)];
+unsafe fn new_method(m: &str) -> *mut Obj { make(T_METHOD, &[METHOD_VT.0.as_ptr(), METHOD_STR_VT.0.as_ptr()], &METHOD_IIDS, m.to_string()) }
+unsafe extern "system" fn method_get(o: *mut Obj, out: *mut *mut c_void) -> Hr { *out = hs(d::<String, 0>(o)); S_OK }
+unsafe extern "system" fn method_str(o: *mut Obj, out: *mut *mut c_void) -> Hr { *out = hs(d::<String, 1>(o)); S_OK }
+static METHOD_VT: Vtbl<7> = vt!(7, String, 0; method_get);
+static METHOD_STR_VT: Vtbl<7> = vt!(7, String, 1; method_str);
+
+struct Content { body: Arc<hc::Body>, headers: P }
+static CONTENT_IIDS: [(Guid, usize); 3] = [(IID_CONTENT, 0), (IID_CLOSABLE, 1), (IID_STRINGABLE, 2)];
+unsafe fn new_content(body: Vec<u8>, headers: Vec<(String, String)>) -> *mut Obj { new_content_body(Arc::new(hc::Body::full(body)), headers) }
+unsafe fn new_content_body(body: Arc<hc::Body>, headers: Vec<(String, String)>) -> *mut Obj {
+    make(T_CONTENT, &[CONTENT_VT.0.as_ptr(), CLOSABLE_VT.0.as_ptr(), STR_EMPTY_VT.0.as_ptr()], &CONTENT_IIDS, Content { body, headers: P(new_headers(2, headers)) })
+}
+unsafe fn body_op(iid: Guid, b: &Arc<hc::Body>, f: fn(Vec<u8>) -> Res) -> *mut Obj {
+    let op = new_op(iid);
+    if b.is_done() { complete(op, b.all().map(f)); return op; }
+    let (opp, b) = (P::add(op), b.clone());
+    std::thread::spawn(move || unsafe { let opp = opp; mta(); complete(opp.0, b.all().map(f)); });
+    op
+}
+unsafe extern "system" fn content_headers(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<Content, 0>(o).headers.out(); S_OK }
+unsafe extern "system" fn content_buffer_all(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = body_op(IID_OP_U64, &d::<Content, 0>(o).body, |v| Res::U64(v.len() as u64)); S_OK }
+unsafe extern "system" fn content_read_buffer(o: *mut Obj, out: *mut *mut Obj) -> Hr {
+    *out = body_op(IID_OP_BUFFER, &d::<Content, 0>(o).body, |v| Res::Obj(P(unsafe { crate::crypto::new_buffer(&v) })));
+    S_OK
+}
+unsafe extern "system" fn content_read_string(o: *mut Obj, out: *mut *mut Obj) -> Hr {
+    *out = body_op(IID_OP_STRING, &d::<Content, 0>(o).body, |v| Res::Str(String::from_utf8_lossy(&v).into_owned()));
+    S_OK
+}
+unsafe extern "system" fn content_length(o: *mut Obj, n: *mut u64, r: *mut u8) -> Hr {
+    let c = d::<Content, 0>(o);
+    let len = if c.body.is_done() { Some(c.body.len() as u64) } else { hc::get(&headers_list(c.headers.0), "Content-Length").and_then(|v| v.trim().parse().ok()) };
+    *n = len.unwrap_or(0);
+    *r = len.is_some() as u8;
+    S_OK
+}
+const T_INSTREAM: u32 = 28;
+struct InStream { body: Arc<hc::Body>, pos: Mutex<usize> }
+static INSTREAM_IIDS: [(Guid, usize); 2] = [(IID_INPUT_STREAM, 0), (IID_CLOSABLE, 1)];
+unsafe fn in_fill(o: *mut Obj, buffer: *mut Obj, p: *mut u8, max: usize) -> Result<Res, Hr> {
+    let s = d::<InStream, 0>(o);
+    let mut pos = s.pos.lock().unwrap();
+    let chunk = s.body.read_at(*pos, max)?;
+    std::ptr::copy_nonoverlapping(chunk.as_ptr(), p, chunk.len());
+    *pos += chunk.len();
+    let ib = P(qi(buffer, &IID_IBUFFER));
+    slot::<unsafe extern "system" fn(*mut Obj, u32) -> Hr>(ib.0, 8)(ib.0, chunk.len() as u32);
+    Ok(Res::Obj(P::add(buffer)))
+}
+unsafe extern "system" fn in_read(o: *mut Obj, buffer: *mut Obj, count: u32, _opt: u32, out: *mut *mut Obj) -> Hr {
+    *out = std::ptr::null_mut();
+    let (ib, ba) = (qi(buffer, &IID_IBUFFER), qi(buffer, &IID_BYTE_ACCESS));
+    let (ib, ba) = (P(ib), P(ba));
+    if ib.0.is_null() || ba.0.is_null() { return E_INVALIDARG; }
+    let mut cap = 0u32;
+    slot::<unsafe extern "system" fn(*mut Obj, *mut u32) -> Hr>(ib.0, 6)(ib.0, &mut cap);
+    let mut p = std::ptr::null_mut();
+    if slot::<unsafe extern "system" fn(*mut Obj, *mut *mut u8) -> Hr>(ba.0, 3)(ba.0, &mut p) < 0 || p.is_null() && cap > 0 { return E_INVALIDARG; }
+    let max = count.min(cap) as usize;
+    let s = d::<InStream, 0>(o);
+    let ready = s.body.is_done() || s.body.len() > *s.pos.lock().unwrap();
+    let op = new_op(IID_OP_BUFFER_U32);
+    if ready { complete(op, in_fill(o, buffer, p, max)); } else {
+        let (st, buf, opp, pp) = (P::add(o), P::add(buffer), P::add(op), p as usize);
+        std::thread::spawn(move || unsafe { let (st, buf, opp) = (st, buf, opp); mta(); complete(opp.0, in_fill(st.0, buf.0, pp as *mut u8, max)); });
+    }
+    *out = op;
+    S_OK
+}
+static INSTREAM_VT: Vtbl<7> = vt!(7, InStream, 0; in_read);
+static INSTREAM_CLOSE_VT: Vtbl<7> = vt!(7, InStream, 1; ok);
+unsafe extern "system" fn content_read_stream(o: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let st = make(T_INSTREAM, &[INSTREAM_VT.0.as_ptr(), INSTREAM_CLOSE_VT.0.as_ptr()], &INSTREAM_IIDS, InStream { body: d::<Content, 0>(o).body.clone(), pos: Mutex::new(0) });
+    *out = done_op(IID_OP_INPUT, Res::Obj(P(st)));
+    S_OK
+}
+static CONTENT_VT: Vtbl<13> = vt!(13, Content, 0; content_headers, content_buffer_all, content_read_buffer, content_read_stream, content_read_string, content_length, nyi::<612>);
+static CLOSABLE_VT: Vtbl<7> = vt!(7, Content, 1; ok);
+static STR_EMPTY_VT: Vtbl<7> = vt!(7, Content, 2; str_empty);
+unsafe extern "system" fn str_empty(_: *mut Obj, out: *mut *mut c_void) -> Hr { *out = std::ptr::null_mut(); S_OK }
+
+struct Request { method: Mutex<P>, uri: Mutex<P>, content: Mutex<P>, headers: P, props: P }
+const IID_MAP_SO: Guid = g(0x1b0d3570, 0x0877, 0x5ec2, [0x8a, 0x2c, 0x3b, 0x95, 0x39, 0x50, 0x6a, 0xca]);
+const T_PROPS: u32 = 21;
+static PROPS_IIDS: [(Guid, usize); 1] = [(IID_MAP_SO, 0)];
+type Props = Mutex<Vec<(String, P)>>;
+unsafe extern "system" fn pm_lookup(o: *mut Obj, k: *mut c_void, v: *mut *mut Obj) -> Hr {
+    let k = hstring_to_string(k);
+    match d::<Props, 0>(o).lock().unwrap().iter().find(|e| e.0 == k) { Some(e) => { *v = e.1.out(); S_OK } None => { *v = std::ptr::null_mut(); E_BOUNDS } }
+}
+unsafe extern "system" fn pm_size(o: *mut Obj, n: *mut u32) -> Hr { *n = d::<Props, 0>(o).lock().unwrap().len() as u32; S_OK }
+unsafe extern "system" fn pm_haskey(o: *mut Obj, k: *mut c_void, r: *mut u8) -> Hr { let k = hstring_to_string(k); *r = d::<Props, 0>(o).lock().unwrap().iter().any(|e| e.0 == k) as u8; S_OK }
+unsafe extern "system" fn pm_insert(o: *mut Obj, k: *mut c_void, v: *mut Obj, replaced: *mut u8) -> Hr {
+    let k = hstring_to_string(k);
+    let mut l = d::<Props, 0>(o).lock().unwrap();
+    let old = l.iter().position(|e| e.0 == k).map(|i| l.remove(i));
+    *replaced = old.is_some() as u8;
