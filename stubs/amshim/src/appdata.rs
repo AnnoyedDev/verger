@@ -281,3 +281,98 @@ pub(crate) mod persist {
         MAPS.lock().unwrap().push((path.to_string(), map as usize));
         let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else { return };
         LOADING.with(|l| l.set(true));
+        for (_, k, t, v) in crate::settingsfile::parse(&text).into_iter().filter(|e| e.0 == path) {
+            let value = decode(t, &v);
+            if value.is_null() { continue; }
+            let mut replaced = 0u8;
+            insert(map, HString::new(&k).0, value, &mut replaced);
+            release(value);
+        }
+        LOADING.with(|l| l.set(false));
+        crate::diag::trace(&format!("ApplicationData {path}: settings loaded"));
+    }
+
+    unsafe fn changed(m: *mut Obj) {
+        if LOADING.with(|l| l.get()) { return; }
+        let maps = MAPS.lock().unwrap().clone();
+        if !maps.iter().any(|e| e.1 == m as usize) { return; }
+        let mut entries = Vec::new();
+        for (path, map) in maps {
+            let it = qi(map as *mut Obj, &IID_ITERABLE);
+            if it.is_null() { continue; }
+            let mut cur = std::ptr::null_mut();
+            slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(it, 6)(it, &mut cur);
+            release(it);
+            if cur.is_null() { continue; }
+            loop {
+                let mut has = 0u8;
+                slot::<unsafe extern "system" fn(*mut Obj, *mut u8) -> Hr>(cur, 7)(cur, &mut has);
+                if has == 0 { break; }
+                let mut kvp = std::ptr::null_mut();
+                slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(cur, 6)(cur, &mut kvp);
+                if !kvp.is_null() {
+                    let (mut k, mut v) = (std::ptr::null_mut(), std::ptr::null_mut());
+                    slot::<unsafe extern "system" fn(*mut Obj, *mut *mut c_void) -> Hr>(kvp, 6)(kvp, &mut k);
+                    slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(kvp, 7)(kvp, &mut v);
+                    if let Some((t, text)) = encode(v) { entries.push((path.clone(), hstring_to_string(k), t, text)); }
+                    if !k.is_null() { WindowsDeleteString(k); }
+                    if !v.is_null() { release(v); }
+                    release(kvp);
+                }
+                slot::<unsafe extern "system" fn(*mut Obj, *mut u8) -> Hr>(cur, 8)(cur, &mut has);
+            }
+            release(cur);
+        }
+        let Some(f) = file() else { return };
+        let tmp = f.with_extension("tmp");
+        if std::fs::write(&tmp, crate::settingsfile::format(&entries)).is_ok() { let _ = std::fs::rename(&tmp, &f); }
+        crate::diag::trace(&format!("ApplicationData saved {} value(s)", entries.len()));
+    }
+
+    unsafe fn get<T: Default>(pv: *mut Obj, s: usize) -> T {
+        let mut v = T::default();
+        slot::<unsafe extern "system" fn(*mut Obj, *mut T) -> Hr>(pv, s)(pv, &mut v);
+        v
+    }
+    unsafe fn encode(v: *mut Obj) -> Option<(u32, String)> {
+        if v.is_null() { return None; }
+        let pv = qi(v, &IID_PROPERTY_VALUE);
+        if pv.is_null() { return None; }
+        let t: u32 = get(pv, 6);
+        let text = match t {
+            1 => Some(get::<u8>(pv, 8).to_string()), 2 => Some(get::<i16>(pv, 9).to_string()), 3 => Some(get::<u16>(pv, 10).to_string()),
+            4 => Some(get::<i32>(pv, 11).to_string()), 5 => Some(get::<u32>(pv, 12).to_string()), 6 => Some(get::<i64>(pv, 13).to_string()),
+            7 => Some(get::<u64>(pv, 14).to_string()), 8 => Some(get::<f32>(pv, 15).to_string()), 9 => Some(get::<f64>(pv, 16).to_string()),
+            10 => Some(get::<u16>(pv, 17).to_string()), 11 => Some(get::<u8>(pv, 18).to_string()),
+            12 => { let h: *mut c_void = get::<usize>(pv, 19) as *mut c_void; let s = hstring_to_string(h); if !h.is_null() { WindowsDeleteString(h); } Some(s) }
+            14 => Some(get::<i64>(pv, 21).to_string()), 15 => Some(get::<i64>(pv, 22).to_string()),
+            _ => None,
+        };
+        release(pv);
+        text.map(|s| (t, s))
+    }
+    pub(crate) unsafe fn decode(t: u32, s: &str) -> *mut Obj {
+        static STATICS: OnceLock<usize> = OnceLock::new();
+        let st = *STATICS.get_or_init(|| {
+            let mut f = std::ptr::null_mut();
+            RoGetActivationFactory(HString::new("Windows.Foundation.PropertyValue").0, &IID_PV_STATICS, &mut f);
+            f as usize
+        }) as *mut Obj;
+        if st.is_null() { return st; }
+        let mut out = std::ptr::null_mut();
+        type Int = unsafe extern "system" fn(*mut Obj, u64, *mut *mut Obj) -> Hr;
+        let mut int = |slot_i: usize, v: Option<u64>| { if let Some(v) = v { slot::<Int>(st, slot_i)(st, v, &mut out); } };
+        match t {
+            1..=6 | 10 | 11 | 14 | 15 => {
+                let s_i = match t { 1..=6 => t as usize + 6, 10 => 16, 11 => 17, 14 => 21, _ => 22 };
+                int(s_i, s.parse::<i64>().ok().map(|v| v as u64));
+            }
+            7 => int(13, s.parse::<u64>().ok()),
+            8 => if let Ok(v) = s.parse::<f32>() { slot::<unsafe extern "system" fn(*mut Obj, f32, *mut *mut Obj) -> Hr>(st, 14)(st, v, &mut out); },
+            9 => if let Ok(v) = s.parse::<f64>() { slot::<unsafe extern "system" fn(*mut Obj, f64, *mut *mut Obj) -> Hr>(st, 15)(st, v, &mut out); },
+            12 => { let h = HString::new(s); slot::<unsafe extern "system" fn(*mut Obj, *mut c_void, *mut *mut Obj) -> Hr>(st, 18)(st, h.0, &mut out); }
+            _ => {}
+        }
+        out
+    }
+}
