@@ -218,3 +218,113 @@ unsafe extern "system" fn it_addref(o: *mut Obj) -> u32 { f_addref(file_of_item(
 unsafe extern "system" fn it_release(o: *mut Obj) -> u32 { f_release(file_of_item(o)) }
 unsafe extern "system" fn it_name(o: *mut Obj, s: *mut *mut c_void) -> Hr { f_name(file_of_item(o), s) }
 unsafe extern "system" fn it_path(o: *mut Obj, s: *mut *mut c_void) -> Hr { f_path(file_of_item(o), s) }
+unsafe extern "system" fn it_attrs(o: *mut Obj, a: *mut u32) -> Hr { f_attrs(file_of_item(o), a) }
+unsafe extern "system" fn it_is_type(o: *mut Obj, ty: i32, out: *mut u8) -> Hr {
+    *out = (ty == if (*(file_of_item(o) as *mut File)).folder { 2 } else { 1 }) as u8;
+    S_OK
+}
+#[repr(C)]
+struct Props { vtbl: *const *const (), refs: AtomicU32, size: u64, modified: i64, created: i64 }
+fn filetime(t: std::io::Result<std::time::SystemTime>) -> i64 {
+    t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| (d.as_nanos() / 100) as i64 + 116_444_736_000_000_000)
+}
+unsafe extern "system" fn bp_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+    let i = *iid;
+    if i == IID_IUNKNOWN || i == IID_IINSPECTABLE || i == IID_BASIC_PROPS || i == IID_AGILE { (*(o as *mut Props)).refs.fetch_add(1, Ordering::Relaxed); *out = o; return S_OK; }
+    trace_iid("BasicProperties", &i);
+    *out = std::ptr::null_mut();
+    E_NOINTERFACE
+}
+unsafe extern "system" fn bp_addref(o: *mut Obj) -> u32 { (*(o as *mut Props)).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+unsafe extern "system" fn bp_release(o: *mut Obj) -> u32 {
+    let n = (*(o as *mut Props)).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if n == 0 { drop(Box::from_raw(o as *mut Props)); }
+    n
+}
+unsafe extern "system" fn bp_size(o: *mut Obj, v: *mut u64) -> Hr { *v = (*(o as *mut Props)).size; S_OK }
+unsafe extern "system" fn bp_modified(o: *mut Obj, v: *mut i64) -> Hr { *v = (*(o as *mut Props)).modified; S_OK }
+unsafe extern "system" fn bp_created(o: *mut Obj, v: *mut i64) -> Hr { *v = (*(o as *mut Props)).created; S_OK }
+static BP_VTBL: Vtbl<9> = Vtbl([
+    bp_qi as *const (), bp_addref as *const (), bp_release as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    bp_size as *const (), bp_modified as *const (), bp_created as *const (),
+]);
+unsafe extern "system" fn it_basic_props(o: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let f = &*(file_of_item(o) as *mut File);
+    *out = match std::fs::metadata(&f.path) {
+        Ok(m) => {
+            let p = Box::into_raw(Box::new(Props { vtbl: BP_VTBL.0.as_ptr(), refs: AtomicU32::new(1), size: if m.is_dir() { 0 } else { m.len() }, modified: filetime(m.modified()), created: filetime(m.created()) }));
+            new_op(IID_OP_BASIC_PROPS, p as *mut Obj, S_OK)
+        }
+        Err(e) => new_op(IID_OP_BASIC_PROPS, std::ptr::null_mut(), io_hr(e)),
+    };
+    S_OK
+}
+unsafe fn rename(o: *mut Obj, name: *mut c_void, option: i32, out: *mut *mut Obj) -> Hr {
+    let f = &mut *(file_of_item(o) as *mut File);
+    let dir = f.path.rsplit_once('\\').map_or(String::new(), |p| p.0.to_string());
+    let name = hstring_to_string(name);
+    let taken = |n: &str| std::path::Path::new(&format!("{dir}\\{n}")).exists();
+    let name = if option == 0 { crate::uri::unique_name(&name, taken) } else { name };
+    let to = format!("{dir}\\{name}");
+    let r = if to.eq_ignore_ascii_case(&f.path) { Ok(()) }
+        else if option == 2 && taken(&name) { Err(ALREADY_EXISTS) }
+        else { std::fs::rename(&f.path, &to).map_err(io_hr) };
+    crate::diag::trace(&format!("StorageItem rename {} -> {to}: {r:?}", f.path));
+    if r.is_ok() { f.path = to; }
+    *out = new_action(r.err().unwrap_or(S_OK));
+    S_OK
+}
+unsafe extern "system" fn it_rename(o: *mut Obj, n: *mut c_void, out: *mut *mut Obj) -> Hr { rename(o, n, 2, out) }
+unsafe extern "system" fn it_rename_opt(o: *mut Obj, n: *mut c_void, opt: i32, out: *mut *mut Obj) -> Hr { rename(o, n, opt, out) }
+unsafe extern "system" fn it_delete(o: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let f = &*(file_of_item(o) as *mut File);
+    let r = if f.folder { std::fs::remove_dir_all(&f.path) } else { std::fs::remove_file(&f.path) };
+    *out = new_action(r.map_or_else(io_hr, |_| S_OK));
+    S_OK
+}
+unsafe extern "system" fn it_delete_opt(o: *mut Obj, _opt: i32, out: *mut *mut Obj) -> Hr { it_delete(o, out) }
+static ITEM_VTBL: Vtbl<16> = Vtbl([
+    it_qi as *const (), it_addref as *const (), it_release as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    it_rename as *const (), it_rename_opt as *const (), it_delete as *const (), it_delete_opt as *const (), it_basic_props as *const (),
+    it_name as *const (), it_path as *const (), it_attrs as *const (), it_unimpl::<14> as *const (), it_is_type as *const (),
+]);
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleFileNameW(m: *mut c_void, buf: *mut u16, n: u32) -> u32;
+    fn GetFileAttributesW(p: *const u16) -> u32;
+    fn GetUserDefaultLocaleName(buf: *mut u16, n: i32) -> i32;
+}
+
+unsafe fn resolve_qualified(path: String) -> String {
+    let w: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    if GetFileAttributesW(w.as_ptr()) != u32::MAX { return path; }
+    let Some((dir, name)) = path.rsplit_once('\\') else { return path };
+    let Ok(rd) = std::fs::read_dir(dir) else { return path };
+    let files: Vec<String> = rd.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+    let mut buf = [0u16; 85];
+    let n = GetUserDefaultLocaleName(buf.as_mut_ptr(), 85).max(1) as usize - 1;
+    let lang = String::from_utf16_lossy(&buf[..n]);
+    crate::uri::pick_language_variant(name, &files, &lang).map_or(path.clone(), |f| format!("{dir}\\{f}"))
+}
+
+unsafe fn file_op(path: Option<String>, out: *mut *mut Obj) -> Hr {
+    if out.is_null() { return E_INVALIDARG; }
+    let path = path.map(|p| resolve_qualified(p));
+    let exists = path.as_ref().is_some_and(|p| {
+        let w: Vec<u16> = p.encode_utf16().chain([0]).collect();
+        let a = GetFileAttributesW(w.as_ptr());
+        a != u32::MAX && a & 0x10 == 0
+    });
+    crate::diag::trace(&format!("StorageFile for {path:?}: {}", if exists { "found" } else { "not found" }));
+    *out = match path {
+        Some(p) if exists => new_op(IID_OP_FILE, new_file(p), S_OK),
+        _ => new_op(IID_OP_FILE, std::ptr::null_mut(), NOT_FOUND),
+    };
+    S_OK
+}
+unsafe extern "system" fn s_from_path(_: *mut Obj, path: *mut c_void, out: *mut *mut Obj) -> Hr {
+    let p = hstring_to_string(path);
+    file_op((!p.is_empty()).then_some(p), out)
+}
+unsafe extern "system" fn s_from_uri(_: *mut Obj, uri: *mut Obj, out: *mut *mut Obj) -> Hr {
