@@ -76,3 +76,81 @@ macro_rules! node_vt { ($k:literal) => { vt!(29, XNode, $k;
 static NODE_VT0: Vtbl<29> = node_vt!(0);
 static NODE_VT1: Vtbl<29> = node_vt!(1);
 
+unsafe extern "system" fn s_xml<const K: usize>(o: *mut Obj, out: *mut *mut c_void) -> Hr { let (t, i) = xn::<K>(o); *out = hs(&t.xml(i)); S_OK }
+unsafe extern "system" fn s_text<const K: usize>(o: *mut Obj, out: *mut *mut c_void) -> Hr { let (t, i) = xn::<K>(o); *out = hs(&t.inner_text(i)); S_OK }
+static SER_VT1: Vtbl<9> = vt!(9, XNode, 1; s_xml::<1>, s_text::<1>, nyi::<910>);
+static SER_VT2: Vtbl<9> = vt!(9, XNode, 2; s_xml::<2>, s_text::<2>, nyi::<910>);
+static SEL_VT2: Vtbl<10> = vt!(10, XNode, 2; nyi::<911>, nyi::<912>, nyi::<913>, nyi::<914>);
+static SEL_VT3: Vtbl<10> = vt!(10, XNode, 3; nyi::<911>, nyi::<912>, nyi::<913>, nyi::<914>);
+
+unsafe extern "system" fn e_tag(o: *mut Obj, out: *mut *mut c_void) -> Hr { let (t, i) = xn::<3>(o); *out = hs(&t.nodes[i].name); S_OK }
+unsafe extern "system" fn e_attr(o: *mut Obj, name: *mut c_void, out: *mut *mut c_void) -> Hr {
+    let (t, i) = xn::<3>(o);
+    let n = hstring_to_string(name);
+    *out = hs(t.nodes[i].attrs.iter().find(|a| a.0 == n).map_or("", |a| a.1.as_str()));
+    S_OK
+}
+unsafe extern "system" fn e_attr_ns(o: *mut Obj, _ns: *mut Obj, name: *mut c_void, out: *mut *mut c_void) -> Hr { e_attr(o, name, out) }
+unsafe extern "system" fn e_by_tag(o: *mut Obj, name: *mut c_void, out: *mut *mut Obj) -> Hr { let (t, i) = xn::<3>(o); by_tag(t, i, name, out) }
+unsafe fn by_tag(t: Arc<Tree>, i: usize, name: *mut c_void, out: *mut *mut Obj) -> Hr {
+    let mut v = vec![];
+    t.by_tag(i, &hstring_to_string(name), &mut v);
+    *out = new_list(t, v);
+    S_OK
+}
+static ELEM_VT: Vtbl<19> = vt!(19, XNode, 3; e_tag, e_attr, nyi::<920>, nyi::<921>, nyi::<922>, nyi::<923>, nyi::<924>, e_by_tag, nyi::<925>, e_attr_ns, nyi::<926>, nyi::<927>, nyi::<928>);
+
+unsafe extern "system" fn c_data(o: *mut Obj, out: *mut *mut c_void) -> Hr { let (t, i) = xn::<3>(o); *out = hs(&t.nodes[i].value); S_OK }
+unsafe extern "system" fn c_len(o: *mut Obj, out: *mut u32) -> Hr { let (t, i) = xn::<3>(o); *out = t.nodes[i].value.encode_utf16().count() as u32; S_OK }
+unsafe extern "system" fn c_sub(o: *mut Obj, off: u32, n: u32, out: *mut *mut c_void) -> Hr {
+    let (t, i) = xn::<3>(o);
+    let w: Vec<u16> = t.nodes[i].value.encode_utf16().collect();
+    if off as usize > w.len() { *out = std::ptr::null_mut(); return E_INVALIDARG; }
+    *out = hs(&String::from_utf16_lossy(&w[off as usize..(off as usize).saturating_add(n as usize).min(w.len())]));
+    S_OK
+}
+static CHAR_VT: Vtbl<14> = vt!(14, XNode, 3; c_data, nyi::<930>, c_len, c_sub, nyi::<931>, nyi::<932>, nyi::<933>, nyi::<934>);
+static TEXT_VT: Vtbl<7> = vt!(7, XNode, 4; nyi::<935>);
+
+unsafe extern "system" fn doc_root(o: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let (t, _) = xn::<0>(o);
+    *out = t.document_element().map_or(std::ptr::null_mut(), |r| face_at(new_node(&t, r), 3));
+    S_OK
+}
+unsafe extern "system" fn doc_by_tag(o: *mut Obj, name: *mut c_void, out: *mut *mut Obj) -> Hr { let (t, _) = xn::<0>(o); by_tag(t, 0, name, out) }
+unsafe extern "system" fn doc_uri(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = std::ptr::null_mut(); S_OK }
+static DOC_VT: Vtbl<23> = vt!(23, XNode, 0; doc_uri, nyi::<940>, doc_root, nyi::<941>, nyi::<942>, nyi::<943>, nyi::<944>, nyi::<945>, nyi::<946>, nyi::<947>,
+    doc_by_tag, nyi::<948>, doc_uri, nyi::<949>, nyi::<950>, nyi::<951>, nyi::<952>);
+unsafe fn load<const K: usize>(o: *mut Obj, text: &str, keep_ws: bool) -> Hr {
+    match Tree::parse(text, keep_ws) {
+        Ok(t) => {
+            crate::diag::trace(&format!("xml: loaded {} bytes, root <{}>, {} nodes, ws={keep_ws}", text.len(), t.document_element().map_or("", |r| t.name(r)), t.nodes.len()));
+            *d::<XNode, K>(o).tree.lock().unwrap() = Arc::new(t); S_OK
+        }
+        Err(e) => { crate::diag::trace(&format!("xml: LoadXml failed: {e}")); XML_E_INVALIDATROOTLEVEL }
+    }
+}
+unsafe fn keep_ws(settings: *mut Obj) -> bool {
+    let mut ws = 0u8;
+    if !settings.is_null() { slot::<unsafe extern "system" fn(*mut Obj, *mut u8) -> Hr>(settings, 14)(settings, &mut ws); }
+    ws != 0
+}
+unsafe extern "system" fn io_load(o: *mut Obj, text: *mut c_void) -> Hr { load::<4>(o, &hstring_to_string(text), false) }
+unsafe extern "system" fn io_load_with(o: *mut Obj, text: *mut c_void, settings: *mut Obj) -> Hr { load::<4>(o, &hstring_to_string(text), keep_ws(settings)) }
+fn decode_bytes(b: &[u8]) -> String {
+    if let Some(r) = b.strip_prefix(&[0xff, 0xfe]) { return String::from_utf16_lossy(&r.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()); }
+    String::from_utf8_lossy(b.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(b)).into_owned()
+}
+unsafe fn load_buffer(o: *mut Obj, buf: *mut Obj, settings: *mut Obj) -> Hr {
+    match crate::crypto::read_buffer(buf) { Some(b) => load::<5>(o, &decode_bytes(&b), keep_ws(settings)), None => E_INVALIDARG }
+}
+unsafe extern "system" fn io2_load(o: *mut Obj, buf: *mut Obj) -> Hr { load_buffer(o, buf, std::ptr::null_mut()) }
+unsafe extern "system" fn io2_load_with(o: *mut Obj, buf: *mut Obj, settings: *mut Obj) -> Hr { load_buffer(o, buf, settings) }
+static DOCIO2_VT: Vtbl<8> = vt!(8, XNode, 5; io2_load, io2_load_with);
+static DOCIO_VT: Vtbl<9> = vt!(9, XNode, 4; io_load, io_load_with, nyi::<953>);
+
+struct List { tree: Arc<Tree>, items: Vec<usize> }
+static LIST_IIDS: [(Guid, usize); 3] = [(IID_LIST, 0), (IID_VV_NODE, 1), (IID_IT_NODE, 2)];
+unsafe fn new_list(tree: Arc<Tree>, items: Vec<usize>) -> *mut Obj {
+    make(T_XLIST, &[LIST_VT.0.as_ptr(), VV_VT.0.as_ptr(), IT_VT.0.as_ptr()], &LIST_IIDS, List { tree, items })
+}
