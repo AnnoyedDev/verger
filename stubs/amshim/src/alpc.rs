@@ -143,3 +143,149 @@ struct Port {
 #[derive(Default)]
 struct Slot { v: Mutex<Option<Vec<u8>>>, cv: Condvar }
 
+struct PendingConn { client: Arc<Port>, sync: Option<Arc<Slot>> }
+
+#[derive(Default)]
+struct State {
+    ports: HashMap<usize, Arc<Port>>,
+    conns: HashMap<u32, PendingConn>,
+    replies: HashMap<u32, Arc<Slot>>,
+    next_id: u32,
+    seq: u32,
+}
+
+fn st() -> MutexGuard<'static, State> {
+    static S: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State { next_id: 0x100, ..Default::default() }));
+    lock(&S)
+}
+
+impl State {
+    fn id(&mut self) -> u32 { self.next_id = self.next_id.wrapping_add(1).max(0x100); self.next_id }
+    fn new_port(&mut self, kind: Kind, name: Vec<u16>, ctx: usize) -> Arc<Port> {
+        let h = ev::create();
+        let p = Arc::new(Port {
+            h, own: ev::dup(h), kind, name, ctx,
+            q: Mutex::new(VecDeque::new()), cv: Condvar::new(),
+            peer: Mutex::new(Weak::new()), conn: Mutex::new(Weak::new()),
+        });
+        if self.ports.insert(p.h, p.clone()).is_some() { trace(&format!("alpc: handle {:#x} reused by a new port", p.h)); }
+        p
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+
+impl Port {
+    fn push(&self, m: Msg) {
+        let mut q = lock(&self.q);
+        q.push_back(m);
+        ev::set(self.own, true);
+        self.cv.notify_all();
+    }
+}
+
+unsafe fn deadline(t: *const i64) -> Option<Instant> {
+    if t.is_null() { return None; }
+    let v = *t;
+    let d = if v < 0 { Duration::from_nanos((-(v as i128) * 100) as u64) } else { Duration::ZERO };
+    Some(Instant::now() + d)
+}
+
+fn wait_slot(s: &Slot, dl: Option<Instant>) -> Option<Vec<u8>> {
+    let mut g = lock(&s.v);
+    loop {
+        if let Some(v) = g.take() { return Some(v); }
+        match dl {
+            None => g = s.cv.wait(g).unwrap_or_else(|e| e.into_inner()),
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl { return None; }
+                g = s.cv.wait_timeout(g, dl - now).unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+    }
+}
+
+fn fill(s: &Slot, v: Vec<u8>) { *lock(&s.v) = Some(v); s.cv.notify_all(); }
+
+unsafe fn read_msg(m: *const PortMessage) -> Vec<u8> {
+    let n = HDR + (*m).data_len as usize;
+    std::slice::from_raw_parts(m as *const u8, n).to_vec()
+}
+
+fn set_hdr(b: &mut [u8], ty: u16, id: u32) {
+    let (pid, tid) = ev::ids();
+    let dl = (b.len() - HDR) as u16;
+    let h = unsafe { &mut *(b.as_mut_ptr() as *mut PortMessage) };
+    h.data_len = dl;
+    h.total_len = dl + HDR as u16;
+    h.ty = ty;
+    h.data_info_off = 0;
+    h.pid = pid;
+    h.tid = tid;
+    h.msg_id = id;
+    h.callback = 0;
+}
+
+fn empty_msg(ty: u16, id: u32) -> Vec<u8> { let mut b = vec![0u8; HDR]; set_hdr(&mut b, ty, id); b }
+
+unsafe fn put_msg(b: &[u8], out: *mut PortMessage, len: *mut usize) -> Ntstatus {
+    if out.is_null() { return OK; }
+    if !len.is_null() {
+        if *len < b.len() { *len = b.len(); return BUFFER_TOO_SMALL; }
+        *len = b.len();
+    }
+    std::ptr::copy_nonoverlapping(b.as_ptr(), out as *mut u8, b.len());
+    OK
+}
+
+unsafe fn attr_ptr(a: *mut u32, flag: u32) -> *mut u8 {
+    if a.is_null() || *a & flag == 0 { return std::ptr::null_mut(); }
+    let mut off = 8;
+    for (f, sz) in ATTR_SIZES {
+        if f == flag { return (a as *mut u8).add(off); }
+        if *a & f != 0 { off += sz; }
+    }
+    std::ptr::null_mut()
+}
+
+unsafe fn name_of(u: *const UnicodeString) -> Vec<u16> {
+    if u.is_null() || (*u).buf.is_null() { return Vec::new(); }
+    std::slice::from_raw_parts((*u).buf, (*u).len as usize / 2).to_vec()
+}
+
+fn lookup(h: *mut c_void) -> Option<Arc<Port>> { st().ports.get(&(h as usize)).cloned() }
+
+#[no_mangle]
+pub unsafe extern "system" fn AlpcInitializeMessageAttribute(flags: u32, buf: *mut u32, size: usize, req: *mut usize) -> Ntstatus {
+    let need = 8 + ATTR_SIZES.iter().filter(|(f, _)| flags & f != 0).map(|(_, s)| s).sum::<usize>();
+    if !req.is_null() { *req = need; }
+    if buf.is_null() || size < need { return BUFFER_TOO_SMALL; }
+    *buf = flags;
+    *buf.add(1) = 0;
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn AlpcGetMessageAttribute(buf: *mut u32, flag: u32) -> *mut c_void { attr_ptr(buf, flag) as _ }
+
+#[no_mangle]
+pub unsafe extern "system" fn NtAlpcCreatePort(out: *mut *mut c_void, oa: *const ObjectAttributes, _pa: *const c_void) -> Ntstatus {
+    if out.is_null() { return INVALID_PARAMETER; }
+    let name = if oa.is_null() { Vec::new() } else { name_of((*oa).name) };
+    let p = st().new_port(Kind::Connection, name, 0);
+    *out = p.h as _;
+    OK
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn NtAlpcConnectPort(
+    out: *mut *mut c_void, name: *const UnicodeString, _oa: *const c_void, _pa: *const c_void, flags: u32,
+    _sid: *const c_void, cmsg: *mut PortMessage, len: *mut usize, _oattr: *mut u32, _iattr: *mut u32, timeout: *const i64,
+) -> Ntstatus {
+    if out.is_null() { return INVALID_PARAMETER; }
+    let want = name_of(name);
+    let mut s = st();
+    let Some(server) = s.ports.values().find(|p| p.kind == Kind::Connection && !want.is_empty() && p.name == want).cloned() else {
+        return NAME_NOT_FOUND;
+    };
