@@ -234,3 +234,121 @@ unsafe extern "system" fn create_il_dump(dev: *mut Obj, el: *const [u32; 8], n: 
         format!("{name}{} fmt {} slot {} off {} class {}", e[2], e[3], e[4], e[5], e[6])
     }).collect();
     crate::diag::trace(&format!("InputLayout {:?}: {}", if out.is_null() { std::ptr::null_mut() } else { *out }, items.join(", ")));
+    hr
+}
+unsafe fn disasm(kind: &str, code: *const u8, len: usize, hr: Hr, out: *mut *mut Obj) {
+    if let (Some(dir), false) = (std::env::var_os("AMSHIM_DUMP"), code.is_null()) {
+        let n = SHADER_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name: Vec<u16> = "d3dcompiler_47.dll\0".encode_utf16().collect();
+        let f = GetProcAddress(LoadLibraryW(name.as_ptr()), b"D3DDisassemble\0".as_ptr());
+        let mut blob = std::ptr::null_mut();
+        let mut text = format!("// shader {:?} hr {hr:#x}\n", if out.is_null() { std::ptr::null_mut() } else { *out });
+        if !f.is_null() && std::mem::transmute::<*mut c_void, unsafe extern "system" fn(*const u8, usize, u32, *const u8, *mut *mut Obj) -> Hr>(f)(code, len, 0, std::ptr::null(), &mut blob) >= 0 && !blob.is_null() {
+            let p = slot::<unsafe extern "system" fn(*mut Obj) -> *const u8>(blob, 3)(blob);
+            let l = slot::<unsafe extern "system" fn(*mut Obj) -> usize>(blob, 4)(blob);
+            text.push_str(&String::from_utf8_lossy(std::slice::from_raw_parts(p, l)));
+            release(blob);
+        }
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{kind}-{n}.txt")), text);
+    }
+}
+
+static ORIG_SUBRESOURCE_SURFACE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+unsafe extern "system" fn subresource_surface(res: *mut Obj, index: u32, out: *mut *mut Obj) -> Hr {
+    const IID_TEXTURE2D: Guid = Guid(0x6f15aaf2, 0xd208, 0x4e89, [0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c]);
+    const IID_DXGI_SURFACE2: Guid = Guid(0xaba496dd, 0xb617, 0x4cb8, [0xa8, 0x66, 0xbc, 0x44, 0xd7, 0xeb, 0x1f, 0xa2]);
+    let tex = qi(res, &IID_TEXTURE2D);
+    if index == 0 && !tex.is_null() {
+        let mut d = [0u32; 11];
+        slot::<unsafe extern "system" fn(*mut Obj, *mut [u32; 11])>(tex, 10)(tex, &mut d);
+        release(tex);
+        if d[2] == 1 && d[3] == 1 && !out.is_null() {
+            *out = qi(res, &IID_DXGI_SURFACE2);
+            if !(*out).is_null() { return S_OK; }
+        }
+    } else if !tex.is_null() { release(tex); }
+    let orig: unsafe extern "system" fn(*mut Obj, u32, *mut *mut Obj) -> Hr = std::mem::transmute(*ORIG_SUBRESOURCE_SURFACE.get().unwrap());
+    orig(res, index, out)
+}
+
+unsafe extern "system" fn enqueue_set_event(o: *mut Obj, event: *mut c_void) -> Hr {
+    let dev = qi(o, &IID_D3D11_DEVICE);
+    if !dev.is_null() {
+        let mut ctx = std::ptr::null_mut();
+        slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj)>(dev, 40)(dev, &mut ctx);
+        if !ctx.is_null() { slot::<unsafe extern "system" fn(*mut Obj)>(ctx, 111)(ctx); release(ctx); }
+        release(dev);
+    }
+    if SetEvent(event) == 0 { return E_INVALIDARG; }
+    S_OK
+}
+
+unsafe fn hook_sharing(dev: *mut Obj) {
+    let mut ctx = std::ptr::null_mut();
+    slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj)>(dev, 40)(dev, &mut ctx);
+    if !ctx.is_null() {
+        ORIG_DRAW_INDEXED.get_or_init(|| *(*ctx).vtbl.add(12) as usize);
+        ORIG_DRAW.get_or_init(|| *(*ctx).vtbl.add(13) as usize);
+        patch_vtbl(ctx, 12, draw_indexed as *const ());
+        patch_vtbl(ctx, 13, draw as *const ());
+        ORIG_SWAP_STATE.get_or_init(|| *(*ctx).vtbl.add(131) as usize);
+        patch_vtbl(ctx, 131, swap_state as *const ());
+        release(ctx);
+    }
+    if std::env::var_os("AMSHIM_DUMP").is_some() {
+        ORIG_CREATE_PS.get_or_init(|| *(*dev).vtbl.add(15) as usize);
+        patch_vtbl(dev, 15, create_ps_dump as *const ());
+        ORIG_CREATE_VS.get_or_init(|| *(*dev).vtbl.add(12) as usize);
+        patch_vtbl(dev, 12, create_vs_dump as *const ());
+        ORIG_CREATE_IL.get_or_init(|| *(*dev).vtbl.add(11) as usize);
+        patch_vtbl(dev, 11, create_il_dump as *const ());
+    }
+    const IID_DXGI_DEVICE2: Guid = Guid(0x05008617, 0xfbfd, 0x4051, [0xa7, 0x90, 0x14, 0x48, 0x84, 0xb4, 0xf6, 0xa9]);
+    let d2 = qi(dev, &IID_DXGI_DEVICE2);
+    if !d2.is_null() { patch_vtbl(d2, 16, enqueue_set_event as *const ()); release(d2); }
+    patch_vtbl(dev, 28, open_shared as *const ());
+    let d1 = qi(dev, &IID_D3D11_DEVICE1);
+    if !d1.is_null() { patch_vtbl(d1, 28, open_shared as *const ()); patch_vtbl(d1, 48, open_shared as *const ()); release(d1); }
+    let desc: [u32; 11] = [1, 1, 1, 1, 87, 1, 0, 0, 0x28, 0, 0];
+    let mut t = std::ptr::null_mut();
+    if slot::<unsafe extern "system" fn(*mut Obj, *const [u32; 11], *const c_void, *mut *mut Obj) -> Hr>(dev, 5)(dev, &desc, std::ptr::null(), &mut t) >= 0 {
+        let r1 = qi(t, &IID_DXGI_RESOURCE1);
+        if !r1.is_null() {
+            patch_vtbl(r1, 13, create_shared_handle as *const ());
+            ORIG_SUBRESOURCE_SURFACE.get_or_init(|| *(*r1).vtbl.add(12) as usize);
+            patch_vtbl(r1, 12, subresource_surface as *const ());
+            release(r1);
+        }
+        release(t);
+    }
+}
+
+unsafe extern "system" fn event_register(_: *mut Obj, _event: *mut c_void, cookie: *mut u32) -> Hr {
+    if cookie.is_null() { return E_INVALIDARG; }
+    *cookie = 1;
+    S_OK
+}
+unsafe extern "system" fn event_unregister(_: *mut Obj, _cookie: u32) -> Hr { S_OK }
+
+pub unsafe fn hook_dxgi() {
+    const IID_IDXGIFACTORY7: Guid = Guid(0xa4966eed, 0x76db, 0x44da, [0x84, 0xc1, 0xee, 0x9a, 0x7a, 0xfb, 0x20, 0xa8]);
+    let name: Vec<u16> = "dxgi.dll\0".encode_utf16().collect();
+    let f = GetProcAddress(LoadLibraryW(name.as_ptr()), b"CreateDXGIFactory1\0".as_ptr());
+    if f.is_null() { return; }
+    let create: unsafe extern "system" fn(*const Guid, *mut *mut Obj) -> Hr = std::mem::transmute(f);
+    let mut fac = std::ptr::null_mut();
+    if create(&IID_IDXGIFACTORY7, &mut fac) < 0 || fac.is_null() { return; }
+    patch_vtbl(fac, 22, event_register as *const ());
+    patch_vtbl(fac, 23, event_unregister as *const ());
+    patch_vtbl(fac, 30, event_register as *const ());
+    patch_vtbl(fac, 31, event_unregister as *const ());
+    let mut ad = std::ptr::null_mut();
+    if slot::<unsafe extern "system" fn(*mut Obj, u32, *mut *mut Obj) -> Hr>(fac, 12)(fac, 0, &mut ad) >= 0 && !ad.is_null() {
+        let mut out = std::ptr::null_mut();
+        if slot::<unsafe extern "system" fn(*mut Obj, u32, *mut *mut Obj) -> Hr>(ad, 7)(ad, 0, &mut out) >= 0 && !out.is_null() {
+            patch_vtbl(out, 10, wait_vblank as *const ());
+            release(out);
+        }
+        release(ad);
+    }
+    release(fac);
