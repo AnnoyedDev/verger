@@ -352,3 +352,122 @@ pub unsafe fn hook_dxgi() {
         release(ad);
     }
     release(fac);
+}
+
+unsafe extern "system" fn wait_vblank(_: *mut Obj) -> Hr {
+    let (mut now, mut freq) = (0i64, 0i64);
+    QueryPerformanceCounter(&mut now);
+    QueryPerformanceFrequency(&mut freq);
+    let ms = crate::geom::until_next_tick(now, freq, 60);
+    if ms > 0 { Sleep(ms); }
+    S_OK
+}
+
+#[repr(C)]
+pub struct QueryAdapterInfo { adapter: u32, ty: u32, data: *mut c_void, size: u32 }
+const KMTQAITYPE_ADAPTERTYPE: u32 = 15;
+const ADAPTERTYPE_RENDER_AND_DISPLAY: u32 = 0b11;
+
+#[export_name = "D3DKMTQueryAdapterInfo"]
+pub unsafe extern "system" fn query_adapter_info(q: *const QueryAdapterInfo) -> i32 {
+    if !q.is_null() && (*q).ty == KMTQAITYPE_ADAPTERTYPE {
+        if (*q).data.is_null() || (*q).size < 4 { return 0xC000_000Du32 as i32; }
+        *((*q).data as *mut u32) = ADAPTERTYPE_RENDER_AND_DISPLAY;
+        return 0;
+    }
+    static REAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let real = *REAL.get_or_init(|| {
+        let name: Vec<u16> = "gdi32.dll\0".encode_utf16().collect();
+        GetProcAddress(LoadLibraryW(name.as_ptr()), b"D3DKMTQueryAdapterInfo\0".as_ptr()) as usize
+    });
+    if real == 0 { return 0xC000_0002u32 as i32; }
+    std::mem::transmute::<usize, unsafe extern "system" fn(*const QueryAdapterInfo) -> i32>(real)(q)
+}
+
+#[link(name = "ntdll")]
+extern "system" { fn NtQueryObject(h: *mut c_void, class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32; }
+#[link(name = "kernel32")]
+extern "system" {
+    fn CloseHandle(h: *mut c_void) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn DuplicateHandle(sp: *mut c_void, h: *mut c_void, tp: *mut c_void, out: *mut *mut c_void, access: u32, inherit: i32, opts: u32) -> i32;
+    fn SetEvent(h: *mut c_void) -> i32;
+    fn QueryPerformanceCounter(c: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(f: *mut i64) -> i32;
+    fn Sleep(ms: u32);
+    fn CreateEventW(a: *mut c_void, manual: i32, init: i32, name: *const u16) -> *mut c_void;
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(m: *mut c_void, name: *const u8) -> *mut c_void;
+    fn GetModuleHandleW(n: *const u16) -> *mut c_void;
+}
+
+unsafe fn patch_dwmcore_last_release() {
+    const SITE: usize = 0x791cb;
+    const OLD: [u8; 9] = [0xe8, 0x40, 0x1e, 0x13, 0x00, 0x85, 0xc0, 0x75, 0x06];
+    let n: Vec<u16> = "dwmcorei.dll\0".encode_utf16().collect();
+    let m = GetModuleHandleW(n.as_ptr()) as *mut u8;
+    if m.is_null() { return; }
+    let cur = std::slice::from_raw_parts(m.add(SITE), 9);
+    if cur[7..] == [0x90, 0x90] { return; }
+    if cur != OLD { crate::diag::trace("d3d: unknown dwmcorei.dll build, last-release check kept"); return; }
+    crate::diag::patch(m.add(SITE + 7), &[0x90, 0x90]);
+}
+
+type CreateDevice = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *const u32, u32, u32, *mut *mut Obj, *mut u32, *mut *mut Obj) -> Hr;
+
+type CreateDeviceAndSwapChain = unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32, *const u32, u32, u32,
+    *const c_void, *mut *mut Obj, *mut *mut Obj, *mut u32, *mut *mut Obj) -> Hr;
+static REAL_CREATE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+pub unsafe fn real_create_device() -> Option<CreateDevice> {
+    let f = *REAL_CREATE.get_or_init(|| {
+        let name: Vec<u16> = "d3d11.dll\0".encode_utf16().collect();
+        GetProcAddress(LoadLibraryW(name.as_ptr()), b"D3D11CreateDeviceAndSwapChain\0".as_ptr()) as usize
+    });
+    if f == 0 { return None; }
+    unsafe extern "system" fn call(ad: *mut c_void, ty: u32, sw: *mut c_void, flags: u32, fl: *const u32, nfl: u32, sdk: u32,
+                                   dev: *mut *mut Obj, got: *mut u32, ctx: *mut *mut Obj) -> Hr {
+        let f: CreateDeviceAndSwapChain = std::mem::transmute(*REAL_CREATE.get().unwrap());
+        f(ad, ty, sw, flags, fl, nfl, sdk, std::ptr::null(), std::ptr::null_mut(), dev, got, ctx)
+    }
+    Some(call)
+}
+
+pub unsafe fn hook_create_device() {
+    let _ = real_create_device();
+    let name: Vec<u16> = "d3d11.dll\0".encode_utf16().collect();
+    let f = GetProcAddress(LoadLibraryW(name.as_ptr()), b"D3D11CreateDevice\0".as_ptr()) as *mut u8;
+    if !f.is_null() && f as usize != create_device as *const () as usize { crate::diag::jump(f, create_device as *const ()); }
+}
+
+const IID_D3D10_MULTITHREAD: Guid = Guid(0x9b7e4e00, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+static MULTITHREAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn multithread() -> *mut Obj { MULTITHREAD.load(std::sync::atomic::Ordering::Acquire) as *mut Obj }
+
+#[export_name = "D3D11CreateDevice"]
+pub unsafe extern "system" fn create_device(ad: *mut c_void, ty: u32, sw: *mut c_void, flags: u32, fl: *const u32, nfl: u32, sdk: u32,
+                                            dev: *mut *mut Obj, got: *mut u32, ctx: *mut *mut Obj) -> Hr {
+    let Some(real) = real_create_device() else { return E_NOTIMPL };
+    crate::diag::trace(&format!("D3D11CreateDevice adapter {ad:?} type {ty} flags {flags:#x} dev {} from {}", !dev.is_null(), crate::diag::caller(1)));
+    if dev.is_null() { return real(ad, ty, sw, flags, fl, nfl, sdk, dev, got, ctx); }
+    static DEVICE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+    let mut shared = DEVICE.lock().unwrap();
+    if *shared == 0 {
+        let mut d = std::ptr::null_mut();
+        let hr = real(ad, ty, sw, (flags & !3) | 0x20, fl, nfl, sdk, &mut d, std::ptr::null_mut(), std::ptr::null_mut());
+        if hr < 0 { return hr; }
+        add_interface(d, &[IID_D3D11_DEVICE], IID_PARTNER, &PARTNER_VTBL.0);
+        let mt = qi(d, &IID_D3D10_MULTITHREAD);
+        if !mt.is_null() { MULTITHREAD.store(mt as usize, std::sync::atomic::Ordering::Release); }
+        hook_sharing(d);
+        *shared = d as usize;
+    }
+    let d = *shared as *mut Obj;
+    slot::<unsafe extern "system" fn(*mut Obj) -> u32>(d, 1)(d);
+    patch_dwmcore_last_release();
+    *dev = d;
+    if !got.is_null() { *got = slot::<unsafe extern "system" fn(*mut Obj) -> u32>(d, 37)(d); }
+    if !ctx.is_null() { slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj)>(d, 40)(d, ctx); }
+    S_OK
+}
+
