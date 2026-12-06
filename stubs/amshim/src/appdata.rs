@@ -92,3 +92,98 @@ unsafe extern "system" fn k_haskey(o: *mut Obj, key: *mut c_void, out: *mut u8) 
 unsafe extern "system" fn k_split(_: *mut Obj, a: *mut *mut Obj, b: *mut *mut Obj) -> Hr { *a = std::ptr::null_mut(); *b = std::ptr::null_mut(); S_OK }
 static KIDS_VTBL: Vtbl<10> = Vtbl([
     k_qi as *const (), k_addref as *const (), k_release as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    k_lookup as *const (), k_size as *const (), k_haskey as *const (), k_split as *const (),
+]);
+unsafe extern "system" fn c_create(o: *mut Obj, name: *mut c_void, disposition: i32, out: *mut *mut Obj) -> Hr {
+    let c = &*(o as *mut Container);
+    let name = hstring_to_string(name);
+    if name.is_empty() || name.len() > 255 { *out = std::ptr::null_mut(); return E_INVALIDARG; }
+    let mut kids = c.children.lock().unwrap();
+    ensure_saved_children(c, &mut kids);
+    let found = kids.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)).map(|k| k.1);
+    *out = match (found, disposition) {
+        (Some(p), _) => p as *mut Obj,
+        (None, 1) => { *out = std::ptr::null_mut(); return NOT_FOUND; }
+        (None, _) => { let p = new_container(format!("{}/{name}", c.path), &name, c.locality); kids.push((name, p as usize)); p as *mut Obj }
+    };
+    S_OK
+}
+unsafe extern "system" fn c_delete(o: *mut Obj, name: *mut c_void) -> Hr {
+    let name = hstring_to_string(name);
+    (*(o as *mut Container)).children.lock().unwrap().retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+    S_OK
+}
+static CONTAINER_VTBL: Vtbl<12> = Vtbl([
+    c_qi as *const (), addref as *const (), release_static as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    c_name as *const (), c_locality as *const (), c_values as *const (), c_containers as *const (), c_create as *const (), c_delete as *const (),
+]);
+
+unsafe fn closable_owner(o: *mut Obj) -> *mut Obj { (o as *mut *const *const ()).sub(1) as *mut Obj }
+unsafe extern "system" fn cl_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr { c_qi(closable_owner(o), iid, out) }
+unsafe extern "system" fn cl_close(_: *mut Obj) -> Hr { S_OK }
+static CLOSABLE_VTBL: Vtbl<7> = Vtbl([
+    cl_qi as *const (), addref as *const (), release_static as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    cl_close as *const (),
+]);
+
+static ROOTS: Mutex<[usize; 2]> = Mutex::new([0, 0]);
+unsafe fn root(locality: usize) -> *mut Obj {
+    let mut r = ROOTS.lock().unwrap();
+    if r[locality] == 0 { r[locality] = new_container(["L", "R"][locality].into(), "", locality as i32) as usize; }
+    r[locality] as *mut Obj
+}
+
+unsafe extern "system" fn d_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+    let i = *iid;
+    if i == IID_IUNKNOWN || i == IID_IINSPECTABLE || i == IID_IAPPLICATIONDATA { *out = &DATA as *const Obj as *mut Obj; return S_OK; }
+    if i == IID_IAPPLICATIONDATA2 { *out = &DATA2 as *const Obj as *mut Obj; return S_OK; }
+    if i == IID_WEAK_SOURCE { *out = &WEAK_SRC as *const Obj as *mut Obj; return S_OK; }
+    let _ = o;
+    trace_iid("ApplicationData", &i);
+    *out = std::ptr::null_mut();
+    E_NOINTERFACE
+}
+unsafe extern "system" fn d_version(_: *mut Obj, v: *mut u32) -> Hr { *v = 0; S_OK }
+unsafe extern "system" fn d_local(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = root(0); S_OK }
+unsafe extern "system" fn d_roaming(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = root(1); S_OK }
+unsafe extern "system" fn d_unimpl<const S: usize>(_: *mut Obj, out: *mut *mut Obj) -> Hr {
+    crate::diag::trace(&format!("IApplicationData slot {S} not implemented"));
+    *out = std::ptr::null_mut();
+    E_NOTIMPL
+}
+unsafe extern "system" fn d_add(_: *mut Obj, _h: *mut Obj, token: *mut i64) -> Hr { *token = 1; S_OK }
+unsafe extern "system" fn d_remove(_: *mut Obj, _t: i64) -> Hr { S_OK }
+unsafe extern "system" fn d_signal(_: *mut Obj) -> Hr { S_OK }
+unsafe extern "system" fn d_quota(_: *mut Obj, v: *mut u64) -> Hr { *v = 0; S_OK }
+static DATA_VTBL: Vtbl<19> = Vtbl([
+    d_qi as *const (), addref as *const (), release_static as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    d_version as *const (), d_unimpl::<7> as *const (), d_unimpl::<8> as *const (), d_unimpl::<9> as *const (),
+    d_local as *const (), d_roaming as *const (), d_local_folder as *const (), d_roaming_folder as *const (), d_temp_folder as *const (),
+    d_add as *const (), d_remove as *const (), d_signal as *const (), d_quota as *const (),
+]);
+static DATA: Obj = Obj { vtbl: DATA_VTBL.0.as_ptr() };
+static DATA2_VTBL: Vtbl<7> = Vtbl([
+    d_qi as *const (), addref as *const (), release_static as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    d_local_cache as *const (),
+]);
+static DATA2: Obj = Obj { vtbl: DATA2_VTBL.0.as_ptr() };
+
+const IID_WEAK_SOURCE: Guid = Guid(0x00000038, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_WEAK_REF: Guid = Guid(0x00000037, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
+unsafe extern "system" fn w_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+    let i = *iid;
+    let mine = if o as *const Obj == &WEAK_SRC as *const Obj { IID_WEAK_SOURCE } else { IID_WEAK_REF };
+    if i == IID_IUNKNOWN || i == mine { *out = o; return S_OK; }
+    *out = std::ptr::null_mut();
+    E_NOINTERFACE
+}
+unsafe extern "system" fn w_get(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = &WEAK_REF as *const Obj as *mut Obj; S_OK }
+unsafe extern "system" fn w_resolve(_: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr { d_qi(&DATA as *const Obj as *mut Obj, iid, out) }
+static WEAK_SRC_VTBL: Vtbl<4> = Vtbl([w_qi as *const (), addref as *const (), release_static as *const (), w_get as *const ()]);
+static WEAK_REF_VTBL: Vtbl<4> = Vtbl([w_qi as *const (), addref as *const (), release_static as *const (), w_resolve as *const ()]);
+static WEAK_SRC: Obj = Obj { vtbl: WEAK_SRC_VTBL.0.as_ptr() };
+static WEAK_REF: Obj = Obj { vtbl: WEAK_REF_VTBL.0.as_ptr() };
+
+unsafe fn package_folder(name: &str, out: *mut *mut Obj) -> Hr {
+    if out.is_null() { return E_INVALIDARG; }
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else { *out = std::ptr::null_mut(); return E_FAIL };
