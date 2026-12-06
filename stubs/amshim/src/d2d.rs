@@ -726,3 +726,246 @@ pub unsafe fn compose(d3d: *mut Obj, target: *mut Obj, fmt: u32, layers: &[(*mut
     let bitmap = |tex: *mut Obj, options: u32| -> *mut Obj {
         let surf = qi(tex, &IID_SURFACE);
         if surf.is_null() { return surf; }
+        let p = Props { fmt, alpha: 1, dpi_x: 96.0, dpi_y: 96.0, options, ctx: std::ptr::null_mut() };
+        let mut b = std::ptr::null_mut();
+        slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *const Props, *mut *mut Obj) -> Hr>(dc, 62)(dc, surf, &p, &mut b);
+        release(surf);
+        b
+    };
+    let tb = bitmap(target, 1 | 2);
+    if tb.is_null() { return false; }
+    slot::<unsafe extern "system" fn(*mut Obj, *mut Obj)>(dc, 74)(dc, tb);
+    slot::<unsafe extern "system" fn(*mut Obj)>(dc, 48)(dc);
+    slot::<unsafe extern "system" fn(*mut Obj, *const [f32; 6])>(dc, 30)(dc, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    slot::<unsafe extern "system" fn(*mut Obj, *const [f32; 4])>(dc, 47)(dc, &bg);
+    for &(tex, x, y) in layers {
+        let b = bitmap(tex, 0);
+        if b.is_null() { continue; }
+        let mut size = [0f32; 2];
+        slot::<unsafe extern "system" fn(*mut Obj, *mut [f32; 2]) -> *mut [f32; 2]>(b, 4)(b, &mut size);
+        let dst = [x, y, x + size[0], y + size[1]];
+        slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *const [f32; 4], f32, u32, *const [f32; 4])>(dc, 26)(dc, b, &dst, 1.0, 0, std::ptr::null());
+        release(b);
+    }
+    let hr = slot::<unsafe extern "system" fn(*mut Obj, *mut u64, *mut u64) -> Hr>(dc, 49)(dc, std::ptr::null_mut(), std::ptr::null_mut());
+    slot::<unsafe extern "system" fn(*mut Obj, *mut Obj)>(dc, 74)(dc, std::ptr::null_mut());
+    release(tb);
+    hr >= 0
+}
+
+pub struct D2dLock(*mut Obj);
+impl D2dLock {
+    pub fn new() -> Self {
+        let mt = crate::d3d::multithread();
+        if !mt.is_null() { unsafe { slot::<unsafe extern "system" fn(*mut Obj)>(mt, 3)(mt) } }
+        D2dLock(mt)
+    }
+}
+impl Drop for D2dLock {
+    fn drop(&mut self) { if !self.0.is_null() { unsafe { slot::<unsafe extern "system" fn(*mut Obj)>(self.0, 4)(self.0) } } }
+}
+
+const IID_RECT_GEOMETRY: Guid = Guid(0x2cd906a2, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9]);
+static ORIG_COMBINE: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+unsafe fn hook_combine(g: *mut Obj) {
+    let mut h = ORIG_COMBINE.lock().unwrap();
+    if h.iter().any(|e| e.0 == (*g).vtbl as usize) { return; }
+    h.push(((*g).vtbl as usize, *(*g).vtbl.add(11) as usize));
+    patch_vtbl(g, 11, rect_combine as *const ());
+}
+unsafe extern "system" fn outline(g: *mut Obj, m: *const [f32; 6], tol: f32, sink: *mut Obj) -> Hr {
+    slot::<unsafe extern "system" fn(*mut Obj, u32, *const [f32; 6], f32, *mut Obj) -> Hr>(g, 9)(g, 0, m, tol, sink)
+}
+
+unsafe fn emit(sink: *mut Obj, p: &[[f32; 2]]) {
+    slot::<unsafe extern "system" fn(*mut Obj, u64, u32)>(sink, 5)(sink, pt(p[0][0], p[0][1]), 0);
+    slot::<unsafe extern "system" fn(*mut Obj, *const [f32; 2], u32)>(sink, 6)(sink, p[1..].as_ptr(), p.len() as u32 - 1);
+    slot::<unsafe extern "system" fn(*mut Obj, u32)>(sink, 8)(sink, 1);
+}
+static ORIG_WIDENED: OnceLock<usize> = OnceLock::new();
+
+unsafe fn rect_of(g: *mut Obj) -> Option<crate::geom::Rect> {
+    let r = qi(g, &IID_RECT_GEOMETRY);
+    if r.is_null() { return None; }
+    let mut out = [0f32; 4];
+    slot::<unsafe extern "system" fn(*mut Obj, *mut [f32; 4])>(r, 17)(r, &mut out);
+    release(r);
+    Some(out)
+}
+fn pt(x: f32, y: f32) -> u64 { (x.to_bits() as u64) | ((y.to_bits() as u64) << 32) }
+
+unsafe fn rects_of(g: *mut Obj) -> Option<Vec<crate::geom::Rect>> {
+    const IID_GEOMETRY_GROUP: Guid = Guid(0x2cd906a6, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9]);
+    if let Some(r) = rect_of(g) { return Some(vec![r]); }
+    let grp = qi(g, &IID_GEOMETRY_GROUP);
+    if grp.is_null() { return None; }
+    let n = slot::<unsafe extern "system" fn(*mut Obj) -> u32>(grp, 18)(grp) as usize;
+    let mut src = vec![std::ptr::null_mut::<Obj>(); n];
+    slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj, u32)>(grp, 19)(grp, src.as_mut_ptr(), n as u32);
+    release(grp);
+    let rects: Vec<_> = src.iter().map(|&g| rect_of(g)).collect();
+    src.into_iter().filter(|g| !g.is_null()).for_each(|g| release(g));
+    rects.into_iter().collect()
+}
+
+#[repr(C)]
+struct Collect { vt: *const *const (), figs: Vec<Vec<[f32; 2]>> }
+unsafe fn col<'a>(o: *mut Obj) -> &'a mut Collect { &mut *(o as *mut Collect) }
+unsafe extern "system" fn c_qi(o: *mut Obj, _: *const Guid, out: *mut *mut Obj) -> Hr { *out = o; S_OK }
+unsafe extern "system" fn c_ref(_: *mut Obj) -> u32 { 1 }
+unsafe extern "system" fn c_nop(_: *mut Obj, _: u32) {}
+unsafe extern "system" fn c_begin(o: *mut Obj, p: u64, _: u32) { col(o).figs.push(vec![[f32::from_bits(p as u32), f32::from_bits((p >> 32) as u32)]]); }
+unsafe extern "system" fn c_lines(o: *mut Obj, p: *const [f32; 2], n: u32) {
+    if let Some(f) = col(o).figs.last_mut() { f.extend_from_slice(std::slice::from_raw_parts(p, n as usize)); }
+}
+unsafe extern "system" fn c_beziers(o: *mut Obj, b: *const [[f32; 2]; 3], n: u32) {
+    if let Some(f) = col(o).figs.last_mut() { for i in 0..n as usize { f.push((*b.add(i))[2]); } }
+}
+unsafe extern "system" fn c_close(_: *mut Obj) -> Hr { S_OK }
+static COLLECT_VTBL: Vtbl<10> = Vtbl([
+    c_qi as *const (), c_ref as *const (), c_ref as *const (), c_nop as *const (), c_nop as *const (),
+    c_begin as *const (), c_lines as *const (), c_beziers as *const (), c_nop as *const (), c_close as *const (),
+]);
+
+unsafe fn polygons_of(g: *mut Obj, m: *const [f32; 6], tol: f32) -> Option<Vec<Vec<[f32; 2]>>> {
+    let mut c = Collect { vt: COLLECT_VTBL.0.as_ptr(), figs: Vec::new() };
+    let tol = if tol > 0.0 { tol } else { 0.25 };
+    let hr = slot::<unsafe extern "system" fn(*mut Obj, u32, *const [f32; 6], f32, *mut Collect) -> Hr>(g, 9)(g, 1, m, tol, &mut c);
+    (hr >= 0).then_some(c.figs)
+}
+
+unsafe extern "system" fn rect_combine(g: *mut Obj, input: *mut Obj, mode: u32, m: *const [f32; 6], tol: f32, sink: *mut Obj) -> Hr {
+    const INTERSECT: u32 = 1;
+    if let (INTERSECT, false, Some(a), Some(bs)) = (mode, sink.is_null(), rect_of(g), rects_of(input)) {
+        let bs: Option<Vec<_>> = bs.into_iter().map(|b| crate::geom::transform_rect(b, m.as_ref())).collect();
+        if let Some(bs) = bs {
+            for r in bs.into_iter().filter_map(|b| crate::geom::intersect(a, b)) {
+                emit(sink, &[[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]]]);
+            }
+            return S_OK;
+        }
+    }
+    if let (INTERSECT, false, Some(a), Some(polys)) = (mode, sink.is_null(), rect_of(g), polygons_of(input, m, tol)) {
+        for p in polys.iter().map(|p| crate::geom::clip_polygon(p, a)).filter(|p| p.len() >= 3) { emit(sink, &p); }
+        return S_OK;
+    }
+    if let (INTERSECT, false, Some(bs)) = (mode, sink.is_null(), rects_of(input)) {
+        let bs: Option<Vec<_>> = bs.into_iter().map(|b| crate::geom::transform_rect(b, m.as_ref())).collect();
+        if let (Some(bs), Some(polys)) = (bs, polygons_of(g, std::ptr::null(), tol)) {
+            for b in bs { for p in polys.iter().map(|p| crate::geom::clip_polygon(p, b)).filter(|p| p.len() >= 3) { emit(sink, &p); } }
+            return S_OK;
+        }
+    }
+    if let (INTERSECT, false, Some(pa), Some(pb)) = (mode, sink.is_null(), polygons_of(g, std::ptr::null(), tol), polygons_of(input, m, tol)) {
+        let (subject, window) = match (pa.as_slice(), pb.as_slice()) {
+            (_, [w]) if crate::geom::is_convex(w) => (&pa, w),
+            ([w], _) if crate::geom::is_convex(w) => (&pb, w),
+            _ => (&pa, &Vec::new()),
+        };
+        if !window.is_empty() {
+            for p in subject.iter().map(|p| crate::geom::clip_convex(p, window)).filter(|p| p.len() >= 3) { emit(sink, &p); }
+            return S_OK;
+        }
+    }
+    const EXCLUDE: u32 = 3;
+    if let (EXCLUDE, false, Some(pa), Some(pb)) = (mode, sink.is_null(), polygons_of(g, std::ptr::null(), tol), polygons_of(input, m, tol)) {
+        if let Some(r) = crate::geom::exclude(&pa, &pb) {
+            for p in &r { emit(sink, p); }
+            return S_OK;
+        }
+    }
+    const XOR: u32 = 2;
+    if let (EXCLUDE | XOR, false, Some(pa), Some(pb)) = (mode, sink.is_null(), polygons_of(g, std::ptr::null(), tol), polygons_of(input, m, tol)) {
+        slot::<unsafe extern "system" fn(*mut Obj, u32)>(sink, 3)(sink, 0);
+        for p in crate::geom::even_odd_fallback(&pa, &pb, mode == XOR) { emit(sink, &p); }
+        return S_OK;
+    }
+    let kind = [(0x2cd906a3u32, "rounded"), (0x2cd906a4, "ellipse"), (0x2cd906a5, "path"), (0x2cd906bb, "transformed")]
+        .iter().find(|(d1, _)| { let o = qi(input, &Guid(*d1, 0x12e2, 0x11dc, [0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9])); let ok = !o.is_null(); if ok { release(o); } ok })
+        .map_or("?", |k| k.1);
+    crate::diag::trace(&format!("d2d CombineWithGeometry fallback: mode {mode} self {:?} input {kind} {:?}", rect_of(g), rects_of(input)));
+    let orig = ORIG_COMBINE.lock().unwrap().iter().find(|e| e.0 == (*g).vtbl as usize).map_or(0, |e| e.1);
+    if orig == 0 { return E_NOTIMPL; }
+    let orig: unsafe extern "system" fn(*mut Obj, *mut Obj, u32, *const [f32; 6], f32, *mut Obj) -> Hr = std::mem::transmute(orig);
+    orig(g, input, mode, m, tol, sink)
+}
+
+unsafe extern "system" fn inflated_bounds(g: *mut Obj, width: f32, _style: *mut Obj, m: *const [f32; 6], _tol: f32, out: *mut [f32; 4]) -> Hr {
+    let hr = slot::<unsafe extern "system" fn(*mut Obj, *const [f32; 6], *mut [f32; 4]) -> Hr>(g, 4)(g, m, out);
+    if hr < 0 { return hr; }
+    let h = width.abs() / 2.0;
+    let b = &mut *out;
+    if b[0] <= b[2] { *b = [b[0] - h, b[1] - h, b[2] + h, b[3] + h]; }
+    S_OK
+}
+
+unsafe extern "system" fn rect_widened(g: *mut Obj, width: f32, style: *mut Obj, m: *const [f32; 6], tol: f32, out: *mut [f32; 4]) -> Hr {
+    if !style.is_null() {
+        let orig: unsafe extern "system" fn(*mut Obj, f32, *mut Obj, *const [f32; 6], f32, *mut [f32; 4]) -> Hr = std::mem::transmute(*ORIG_WIDENED.get().unwrap());
+        return orig(g, width, style, m, tol, out);
+    }
+    let hr = slot::<unsafe extern "system" fn(*mut Obj, *const [f32; 6], *mut [f32; 4]) -> Hr>(g, 4)(g, m, out);
+    if hr >= 0 { let h = width / 2.0; let b = &mut *out; b[0] -= h; b[1] -= h; b[2] += h; b[3] += h; }
+    hr
+}
+
+unsafe fn ellipse_of(g: *mut Obj) -> [f32; 4] {
+    let mut e = [0f32; 4];
+    slot::<unsafe extern "system" fn(*mut Obj, *mut [f32; 4])>(g, 17)(g, &mut e);
+    e
+}
+unsafe extern "system" fn ellipse_bounds(g: *mut Obj, m: *const [f32; 6], out: *mut [f32; 4]) -> Hr {
+    if out.is_null() { return E_INVALIDARG; }
+    *out = crate::geom::ellipse_bounds(ellipse_of(g), m.as_ref());
+    S_OK
+}
+#[repr(C)]
+struct Point2F { x: f32, y: f32 }
+unsafe extern "system" fn ellipse_contains(g: *mut Obj, p: Point2F, m: *const [f32; 6], _tol: f32, out: *mut i32) -> Hr {
+    if out.is_null() { return E_INVALIDARG; }
+    *out = crate::geom::ellipse_contains(ellipse_of(g), m.as_ref(), [p.x, p.y]) as i32;
+    S_OK
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn amshim_init_d2d() {
+    crate::diag::late_init();
+    crate::d3d::hook_dxgi();
+    crate::d3d::hook_create_device();
+    let iid = IID_ID2D1FACTORY1;
+    let mut f = std::ptr::null_mut();
+    if D2D1CreateFactory(0, &iid, std::ptr::null(), &mut f) >= 0 && !f.is_null() {
+        let mut g = std::ptr::null_mut();
+        let r = RectF { l: 0.0, t: 0.0, r: 1.0, b: 1.0 };
+        if slot::<unsafe extern "system" fn(*mut Obj, *const RectF, *mut *mut Obj) -> Hr>(f, 5)(f, &r, &mut g) >= 0 && !g.is_null() {
+            ORIG_WIDENED.get_or_init(|| *(*g).vtbl.add(5) as usize);
+            patch_vtbl(g, 5, rect_widened as *const ());
+            patch_vtbl(g, 12, outline as *const ());
+            hook_combine(g);
+            release(g);
+        }
+        let mut path = std::ptr::null_mut();
+        if slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(f, 10)(f, &mut path) >= 0 && !path.is_null() {
+            hook_combine(path);
+            patch_vtbl(path, 5, inflated_bounds as *const ());
+            patch_vtbl(path, 12, outline as *const ());
+            release(path);
+        }
+        let mut rr = std::ptr::null_mut();
+        let round = [0.0f32, 0.0, 1.0, 1.0, 0.25, 0.25];
+        if slot::<unsafe extern "system" fn(*mut Obj, *const [f32; 6], *mut *mut Obj) -> Hr>(f, 6)(f, &round, &mut rr) >= 0 && !rr.is_null() {
+            patch_vtbl(rr, 12, outline as *const ());
+            release(rr);
+        }
+        let mut el = std::ptr::null_mut();
+        let ellipse = [0.5f32, 0.5, 0.5, 0.5];
+        if slot::<unsafe extern "system" fn(*mut Obj, *const [f32; 4], *mut *mut Obj) -> Hr>(f, 7)(f, &ellipse, &mut el) >= 0 && !el.is_null() {
+            patch_vtbl(el, 4, ellipse_bounds as *const ());
+            patch_vtbl(el, 5, inflated_bounds as *const ());
+            patch_vtbl(el, 7, ellipse_contains as *const ());
+            patch_vtbl(el, 12, outline as *const ());
+            release(el);
+        }
+        release(f);
+    }
+}
