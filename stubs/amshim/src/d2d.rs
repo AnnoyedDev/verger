@@ -483,3 +483,246 @@ unsafe extern "system" fn create_effect(ctx: *mut Obj, clsid: *const Guid, out: 
         let mut img = std::ptr::null_mut();
         slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj)>(*out, 18)(*out, &mut img);
         if !img.is_null() {
+            release(img);
+            let mut e = EFFECTS.lock().unwrap();
+            e.retain(|x| x.0 != img as usize);
+            e.push((img as usize, *out as usize, *clsid));
+        }
+    }
+    hr
+}
+
+unsafe fn read_bitmap(ctx: *mut Obj, b: *mut Obj) -> Option<(Vec<u8>, usize, usize)> {
+    let mut ps = [0u32; 2];
+    slot::<unsafe extern "system" fn(*mut Obj, *mut [u32; 2]) -> *mut [u32; 2]>(b, 5)(b, &mut ps);
+    let mut pf = [0u32; 2];
+    slot::<unsafe extern "system" fn(*mut Obj, *mut [u32; 2]) -> *mut [u32; 2]>(b, 6)(b, &mut pf);
+    if pf[0] != 87 || ps[0] == 0 || ps[1] == 0 || ps[0] > 4096 || ps[1] > 4096 { return None; }
+    let props = BitmapProps1 { fmt: 87, alpha: 1, dpi_x: 96.0, dpi_y: 96.0, options: 2 | 4, ctx: std::ptr::null_mut() };
+    let mut cpu = std::ptr::null_mut();
+    let size = ps[0] as u64 | (ps[1] as u64) << 32;
+    if slot::<unsafe extern "system" fn(*mut Obj, u64, *const c_void, u32, *const BitmapProps1, *mut *mut Obj) -> Hr>(ctx, 57)(ctx, size, std::ptr::null(), 0, &props, &mut cpu) < 0 || cpu.is_null() { return None; }
+    let mut out = None;
+    if slot::<unsafe extern "system" fn(*mut Obj, *const [u32; 2], *mut Obj, *const [u32; 4]) -> Hr>(cpu, 8)(cpu, std::ptr::null(), b, std::ptr::null()) >= 0 {
+        #[repr(C)] struct Mapped { pitch: u32, bits: *const u8 }
+        let mut m = Mapped { pitch: 0, bits: std::ptr::null() };
+        if slot::<unsafe extern "system" fn(*mut Obj, u32, *mut Mapped) -> Hr>(cpu, 14)(cpu, 1, &mut m) >= 0 && !m.bits.is_null() {
+            let (w, h) = (ps[0] as usize, ps[1] as usize);
+            let mut v = Vec::with_capacity(w * h * 4);
+            for y in 0..h { v.extend_from_slice(std::slice::from_raw_parts(m.bits.add(y * m.pitch as usize), w * 4)); }
+            slot::<unsafe extern "system" fn(*mut Obj) -> Hr>(cpu, 15)(cpu);
+            out = Some((v, w, h));
+        }
+    }
+    release(cpu);
+    out
+}
+
+unsafe fn render_image(ctx: *mut Obj, image: *mut Obj, depth: u32) -> Option<(Vec<u8>, usize, usize, f32, f32)> {
+    let b = qi(image, &IID_ID2D1BITMAP1);
+    if !b.is_null() { let r = read_bitmap(ctx, b); release(b); return r.map(|(v, w, h)| (v, w, h, 0.0, 0.0)); }
+    let Some((_, fx, clsid)) = EFFECTS.lock().unwrap().iter().rev().find(|e| e.0 == image as usize).copied() else { return None };
+    if depth > 4 { return None; }
+    let fx = fx as *mut Obj;
+    let get = |i: u32, out: &mut [f32]| slot::<unsafe extern "system" fn(*mut Obj, u32, u32, *mut f32, u32) -> Hr>(fx, 11)(fx, i, 0, out.as_mut_ptr(), out.len() as u32 * 4) >= 0;
+    let mut input = std::ptr::null_mut();
+    slot::<unsafe extern "system" fn(*mut Obj, u32, *mut *mut Obj)>(fx, 16)(fx, 0, &mut input);
+    if input.is_null() { return None; }
+    if clsid == CLSID_SHADOW && depth == 0 {
+        if let Some(b) = source_bitmap(input, 0) {
+            let mut t = std::ptr::null_mut();
+            slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj)>(ctx, 75)(ctx, &mut t);
+            if !t.is_null() { crate::d3d::note_shadow_source(b, t); release(t); }
+            release(b);
+        }
+    }
+    let src = render_image(ctx, input, depth + 1);
+    release(input);
+    let (v, w, h, x, y) = src?;
+    if clsid == CLSID_AFFINE {
+        let mut m = [0f32; 6];
+        if !get(2, &mut m) || m[..4] != [1.0, 0.0, 0.0, 1.0] { crate::diag::trace(&format!("d2d DrawImage: unsupported affine {m:?}")); return None; }
+        return Some((v, w, h, x + m[4], y + m[5]));
+    }
+    if clsid == CLSID_SHADOW {
+        let (mut sigma, mut color) = ([3.0f32], [0.0f32, 0.0, 0.0, 1.0]);
+        get(0, &mut sigma);
+        get(1, &mut color);
+        let (out, w2, h2, pad) = crate::geom::shadow(&v, w, h, sigma[0], color);
+        return Some((out, w2, h2, x - pad as f32, y - pad as f32));
+    }
+    crate::diag::trace(&format!("d2d DrawImage: unsupported effect {:08x}", clsid.0));
+    None
+}
+
+unsafe fn source_bitmap(image: *mut Obj, depth: u32) -> Option<*mut Obj> {
+    let b = qi(image, &IID_ID2D1BITMAP1);
+    if !b.is_null() { return Some(b); }
+    let fx = EFFECTS.lock().unwrap().iter().rev().find(|e| e.0 == image as usize)?.1 as *mut Obj;
+    if depth > 4 { return None; }
+    let mut input = std::ptr::null_mut();
+    slot::<unsafe extern "system" fn(*mut Obj, u32, *mut *mut Obj)>(fx, 16)(fx, 0, &mut input);
+    if input.is_null() { return None; }
+    let r = source_bitmap(input, depth + 1);
+    release(input);
+    r
+}
+
+unsafe extern "system" fn draw_image(ctx: *mut Obj, image: *mut Obj, offset: *const [f32; 2], rect: *const [f32; 4], interp: u32, mode: u32) {
+    let orig: unsafe extern "system" fn(*mut Obj, *mut Obj, *const [f32; 2], *const [f32; 4], u32, u32) = std::mem::transmute(*ORIG_DRAW_IMAGE.get().unwrap());
+    let effect = !image.is_null() && EFFECTS.lock().unwrap().iter().any(|e| e.0 == image as usize);
+    if effect {
+        if let Some((px, w, h, x, y)) = render_image(ctx, image, 0) {
+            let props = BitmapProps1 { fmt: 87, alpha: 1, dpi_x: 96.0, dpi_y: 96.0, options: 0, ctx: std::ptr::null_mut() };
+            let mut bmp = std::ptr::null_mut();
+            let size = w as u64 | (h as u64) << 32;
+            if slot::<unsafe extern "system" fn(*mut Obj, u64, *const u8, u32, *const BitmapProps1, *mut *mut Obj) -> Hr>(ctx, 57)(ctx, size, px.as_ptr(), w as u32 * 4, &props, &mut bmp) >= 0 && !bmp.is_null() {
+                let off = offset.as_ref().copied().unwrap_or([0.0; 2]);
+                let (r, o) = match rect.as_ref() {
+                    Some(r) => ([r[0] - x, r[1] - y, r[2] - x, r[3] - y], off),
+                    None => ([0.0, 0.0, w as f32, h as f32], [off[0] + x, off[1] + y]),
+                };
+                orig(ctx, bmp, &o, &r, interp, mode);
+                release(bmp);
+                return;
+            }
+        }
+    }
+    orig(ctx, image, offset, rect, interp, mode)
+}
+
+#[repr(C)]
+struct LayerParams { content: [f32; 4], mask: *mut Obj, mask_aa: u32, mask_transform: [f32; 6], opacity: f32, brush: *mut Obj, options: u32 }
+unsafe extern "system" fn push_layer(ctx: *mut Obj, p: *const LayerParams, _layer: *mut Obj) {
+    let (clip, aa) = if p.is_null() { (crate::geom::layer_clip([-f32::MAX, -f32::MAX, f32::MAX, f32::MAX], None, 1.0), 0) } else {
+        let p = &*p;
+        let mut b = [0f32; 4];
+        let mask = (!p.mask.is_null() && slot::<unsafe extern "system" fn(*mut Obj, *const [f32; 6], *mut [f32; 4]) -> Hr>(p.mask, 4)(p.mask, &p.mask_transform, &mut b) >= 0).then_some(b);
+        (crate::geom::layer_clip(p.content, mask, p.opacity), p.mask_aa)
+    };
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        let p = p.as_ref();
+        crate::diag::trace(&format!("d2d PushLayer as clip {clip:?} (mask {}, opacity {:?}, brush {})", p.map_or(false, |p| !p.mask.is_null()), p.map(|p| p.opacity), p.map_or(false, |p| !p.brush.is_null())));
+    }
+    slot::<unsafe extern "system" fn(*mut Obj, *const [f32; 4], u32)>(ctx, 45)(ctx, &clip, aa);
+}
+unsafe extern "system" fn pop_layer(ctx: *mut Obj) { slot::<unsafe extern "system" fn(*mut Obj)>(ctx, 46)(ctx) }
+
+unsafe extern "system" fn p_combine(o: *mut Obj, mode: u32, a: *mut Obj, ma: *const [f32; 6], b: *mut Obj, mb: *const [f32; 6], tol: f32, out: *mut *mut Obj) -> Hr {
+    let f = (*(o as *mut Priv)).fac;
+    if out.is_null() || a.is_null() || b.is_null() { return E_INVALIDARG; }
+    *out = std::ptr::null_mut();
+    let mut ta = std::ptr::null_mut();
+    if !ma.is_null() {
+        let hr = slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *const [f32; 6], *mut *mut Obj) -> Hr>(f, 9)(f, a, ma, &mut ta);
+        if hr < 0 { return hr; }
+    }
+    let src = if ta.is_null() { a } else { ta };
+    let mut path = std::ptr::null_mut();
+    let mut hr = slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(f, 10)(f, &mut path);
+    if hr >= 0 {
+        let mut sink = std::ptr::null_mut();
+        hr = slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(path, 17)(path, &mut sink);
+        if hr >= 0 {
+            hr = slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, u32, *const [f32; 6], f32, *mut Obj) -> Hr>(src, 11)(src, b, mode, mb, tol, sink);
+            let close = slot::<unsafe extern "system" fn(*mut Obj) -> Hr>(sink, 9)(sink);
+            if hr >= 0 { hr = close; }
+            release(sink);
+        }
+        if hr >= 0 { *out = path; } else { release(path); crate::diag::trace(&format!("d2d private Combine mode {mode} failed {hr:#x}")); }
+    }
+    if !ta.is_null() { release(ta); }
+    hr
+}
+
+unsafe extern "system" fn p_gradient(_: *mut Obj, stops: *const [f32; 5], n: u32, _gamma: u32, _pre: u32, _post: u32,
+        _precision: u32, _extend: u32, _interp: u32, format: u32, out: *mut u8, size: u32) -> Hr {
+    if out.is_null() || (n > 0 && stops.is_null()) { return E_INVALIDARG; }
+    if format != 87 && format != 28 { crate::diag::trace(&format!("d2d private GradientStrip: format {format} not supported")); return E_NOTIMPL; }
+    let st: Vec<(f32, [f32; 4])> = (0..n as usize).map(|i| { let s = *stops.add(i); (s[0], [s[1], s[2], s[3], s[4]]) }).collect();
+    let buf = std::slice::from_raw_parts_mut(out, size as usize);
+    crate::geom::gradient_strip(&st, buf);
+    if format == 28 { buf.chunks_exact_mut(4).for_each(|p| p.swap(0, 2)); }
+    S_OK
+}
+
+static PRIV_VTBL: Vtbl<24> = Vtbl([
+    p_qi as *const (), p_addref as *const (), p_release as *const (),
+    p_region as *const (), p_combine as *const (), p_gradient as *const (), p_ok as *const (),
+    p_notimpl as *const (), p_notimpl as *const (), p_notimpl as *const (), p_notimpl as *const (),
+    p_notimpl as *const (), p_notimpl as *const (), p_notimpl as *const (), p_notimpl as *const (),
+    p_create_device as *const (),
+    p_notimpl as *const (), p_notimpl as *const (), p_notimpl as *const (), p_notimpl as *const (),
+    p_notimpl as *const (), p_notimpl as *const (), p_notimpl as *const (), p_notimpl as *const (),
+]);
+
+unsafe extern "system" fn factory_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+    if *iid == IID_PRIVATE {
+        let f = qi(o, &IID_ID2D1FACTORY1);
+        if f.is_null() { *out = std::ptr::null_mut(); return E_NOINTERFACE; }
+        let p = Box::new(Priv { vtbl: PRIV_VTBL.0.as_ptr(), refs: 1.into(), fac: f });
+        *out = Box::into_raw(p) as *mut Obj;
+        return S_OK;
+    }
+    let orig: QiFn = std::mem::transmute(*ORIG_QI.get().unwrap());
+    orig(o, iid, out)
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryW(name: *const u16) -> *mut c_void;
+    fn GetProcAddress(m: *mut c_void, name: *const u8) -> *mut c_void;
+}
+
+static SHARED_FACTORY: OnceLock<usize> = OnceLock::new();
+static MULTITHREAD: OnceLock<usize> = OnceLock::new();
+
+#[no_mangle]
+pub unsafe extern "system" fn D2D1CreateFactory(_ty: u32, iid: *const Guid, opts: *const c_void, out: *mut *mut Obj) -> Hr {
+    if out.is_null() || iid.is_null() { return E_INVALIDARG; }
+    *out = std::ptr::null_mut();
+    let f = *SHARED_FACTORY.get_or_init(|| {
+        let name: Vec<u16> = "d2d1.dll\0".encode_utf16().collect();
+        let real = GetProcAddress(LoadLibraryW(name.as_ptr()), b"D2D1CreateFactory\0".as_ptr());
+        if real.is_null() { return 0; }
+        let real: unsafe extern "system" fn(u32, *const Guid, *const c_void, *mut *mut Obj) -> Hr = std::mem::transmute(real);
+        const IID_ID2D1FACTORY: Guid = Guid(0x06152247, 0x6f50, 0x465a, [0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07]);
+        let mut o = std::ptr::null_mut();
+        if real(1, &IID_ID2D1FACTORY, opts, &mut o) < 0 || o.is_null() { return 0; }
+        ORIG_QI.get_or_init(|| { let q = *(*o).vtbl as usize; patch_vtbl(o, 0, factory_qi as *const ()); q });
+        const IID_MULTITHREAD: Guid = Guid(0x31e6e7bc, 0xe0ff, 0x4d46, [0x8c, 0x64, 0xa0, 0xa8, 0xc4, 0x1c, 0x15, 0xd3]);
+        let mt = qi(o, &IID_MULTITHREAD);
+        if !mt.is_null() { let _ = MULTITHREAD.set(mt as usize); }
+        o as usize
+    });
+    if f == 0 { return E_NOTIMPL; }
+    slot::<unsafe extern "system" fn(*mut Obj, *const Guid, *mut *mut Obj) -> Hr>(f as *mut Obj, 0)(f as *mut Obj, iid, out)
+}
+
+pub unsafe fn compose(d3d: *mut Obj, target: *mut Obj, fmt: u32, layers: &[(*mut Obj, f32, f32)], bg: [f32; 4]) -> bool {
+    static DC: Mutex<usize> = Mutex::new(0);
+    const IID_DXGI_DEVICE: Guid = Guid(0x54ec77fa, 0x1377, 0x44e6, [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c]);
+    const IID_SURFACE: Guid = Guid(0xcafcb56c, 0x6ac3, 0x4889, [0xbf, 0x47, 0x9e, 0x23, 0xbb, 0xd2, 0x60, 0xec]);
+    let mut slot_dc = DC.lock().unwrap();
+    if *slot_dc == 0 {
+        let Some(&f) = SHARED_FACTORY.get() else { return false };
+        let f = f as *mut Obj;
+        let dx = qi(d3d, &IID_DXGI_DEVICE);
+        if dx.is_null() { return false; }
+        let mut dev = std::ptr::null_mut();
+        let hr = slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *mut *mut Obj) -> Hr>(f, 17)(f, dx, &mut dev);
+        release(dx);
+        if hr < 0 || dev.is_null() { return false; }
+        let mut dc = std::ptr::null_mut();
+        slot::<unsafe extern "system" fn(*mut Obj, u32, *mut *mut Obj) -> Hr>(dev, 4)(dev, 0, &mut dc);
+        release(dev);
+        if dc.is_null() { return false; }
+        *slot_dc = dc as usize;
+    }
+    let dc = *slot_dc as *mut Obj;
+    #[repr(C)]
+    struct Props { fmt: u32, alpha: u32, dpi_x: f32, dpi_y: f32, options: u32, ctx: *mut c_void }
+    let bitmap = |tex: *mut Obj, options: u32| -> *mut Obj {
+        let surf = qi(tex, &IID_SURFACE);
+        if surf.is_null() { return surf; }
