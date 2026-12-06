@@ -542,3 +542,275 @@ unsafe extern "system" fn pm_insert(o: *mut Obj, k: *mut c_void, v: *mut Obj, re
     let mut l = d::<Props, 0>(o).lock().unwrap();
     let old = l.iter().position(|e| e.0 == k).map(|i| l.remove(i));
     *replaced = old.is_some() as u8;
+    l.push((k, P::add(v)));
+    S_OK
+}
+unsafe extern "system" fn pm_remove(o: *mut Obj, k: *mut c_void) -> Hr {
+    let k = hstring_to_string(k);
+    let mut l = d::<Props, 0>(o).lock().unwrap();
+    match l.iter().position(|e| e.0 == k) { Some(i) => { l.remove(i); S_OK } None => E_BOUNDS }
+}
+unsafe extern "system" fn pm_clear(o: *mut Obj) -> Hr { d::<Props, 0>(o).lock().unwrap().clear(); S_OK }
+static PROPS_VT: Vtbl<13> = vt!(13, Props, 0; pm_lookup, pm_size, pm_haskey, nyi::<2109>, pm_insert, pm_remove, pm_clear);
+unsafe extern "system" fn rq_props(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<Request, 0>(o).props.out(); S_OK }
+static REQUEST_IIDS: [(Guid, usize); 3] = [(IID_REQUEST, 0), (IID_CLOSABLE, 1), (IID_STRINGABLE, 2)];
+unsafe fn new_request(method: *mut Obj, uri: *mut Obj) -> *mut Obj {
+    make(T_REQUEST, &[REQUEST_VT.0.as_ptr(), REQ_CLOSE_VT.0.as_ptr(), REQ_STR_VT.0.as_ptr()], &REQUEST_IIDS,
+        Request { method: Mutex::new(P::add(method)), uri: Mutex::new(P::add(uri)), content: Mutex::new(P::null()), headers: P(new_headers(0, Vec::new())),
+            props: P(make(T_PROPS, &[PROPS_VT.0.as_ptr()], &PROPS_IIDS, Props::new(Vec::new()))) })
+}
+unsafe extern "system" fn rq_get_content(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<Request, 0>(o).content.lock().unwrap().out(); S_OK }
+unsafe extern "system" fn rq_put_content(o: *mut Obj, v: *mut Obj) -> Hr { *d::<Request, 0>(o).content.lock().unwrap() = P::add(v); S_OK }
+unsafe extern "system" fn rq_headers(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<Request, 0>(o).headers.out(); S_OK }
+unsafe extern "system" fn rq_get_method(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<Request, 0>(o).method.lock().unwrap().out(); S_OK }
+unsafe extern "system" fn rq_put_method(o: *mut Obj, v: *mut Obj) -> Hr { *d::<Request, 0>(o).method.lock().unwrap() = P::add(v); S_OK }
+unsafe extern "system" fn rq_get_uri(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<Request, 0>(o).uri.lock().unwrap().out(); S_OK }
+unsafe extern "system" fn rq_put_uri(o: *mut Obj, v: *mut Obj) -> Hr { *d::<Request, 0>(o).uri.lock().unwrap() = P::add(v); S_OK }
+static REQUEST_VT: Vtbl<15> = vt!(15, Request, 0; rq_get_content, rq_put_content, rq_headers, rq_get_method, rq_put_method, rq_props, rq_get_uri, rq_put_uri, nyi::<314>);
+static REQ_CLOSE_VT: Vtbl<7> = vt!(7, Request, 1; ok);
+unsafe extern "system" fn rq_str(o: *mut Obj, out: *mut *mut c_void) -> Hr {
+    let r = d::<Request, 2>(o);
+    *out = hs(&format!("{} {}", obj_string(r.method.lock().unwrap().0, 6), obj_string(r.uri.lock().unwrap().0, 6)));
+    S_OK
+}
+static REQ_STR_VT: Vtbl<7> = vt!(7, Request, 2; rq_str);
+
+struct Response { status: AtomicI32, version: AtomicI32, reason: Mutex<String>, content: Mutex<P>, headers: P, request: Mutex<P> }
+static RESPONSE_IIDS: [(Guid, usize); 3] = [(IID_RESPONSE, 0), (IID_CLOSABLE, 1), (IID_STRINGABLE, 2)];
+unsafe fn new_response(status: i32, version: i32, reason: String, content: *mut Obj, headers: Vec<(String, String)>, request: *mut Obj) -> *mut Obj {
+    make(T_RESPONSE, &[RESPONSE_VT.0.as_ptr(), RESP_CLOSE_VT.0.as_ptr(), RESP_STR_VT.0.as_ptr()], &RESPONSE_IIDS, Response {
+        status: AtomicI32::new(status), version: AtomicI32::new(version), reason: Mutex::new(reason),
+        content: Mutex::new(P(content)), headers: P(new_headers(1, headers)), request: Mutex::new(P::add(request)),
+    })
+}
+unsafe extern "system" fn rs_get_content(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<Response, 0>(o).content.lock().unwrap().out(); S_OK }
+unsafe extern "system" fn rs_put_content(o: *mut Obj, v: *mut Obj) -> Hr { *d::<Response, 0>(o).content.lock().unwrap() = P::add(v); S_OK }
+unsafe extern "system" fn rs_headers(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<Response, 0>(o).headers.out(); S_OK }
+unsafe extern "system" fn rs_success(o: *mut Obj, r: *mut u8) -> Hr { *r = (200..300).contains(&d::<Response, 0>(o).status.load(Ordering::Relaxed)) as u8; S_OK }
+unsafe extern "system" fn rs_get_reason(o: *mut Obj, out: *mut *mut c_void) -> Hr { *out = hs(&d::<Response, 0>(o).reason.lock().unwrap()); S_OK }
+unsafe extern "system" fn rs_put_reason(o: *mut Obj, v: *mut c_void) -> Hr { *d::<Response, 0>(o).reason.lock().unwrap() = hstring_to_string(v); S_OK }
+unsafe extern "system" fn rs_get_request(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<Response, 0>(o).request.lock().unwrap().out(); S_OK }
+unsafe extern "system" fn rs_put_request(o: *mut Obj, v: *mut Obj) -> Hr { *d::<Response, 0>(o).request.lock().unwrap() = P::add(v); S_OK }
+unsafe extern "system" fn rs_get_source(_: *mut Obj, v: *mut i32) -> Hr { *v = 2; S_OK }
+unsafe extern "system" fn rs_put_any(_: *mut Obj, _v: i32) -> Hr { S_OK }
+unsafe extern "system" fn rs_get_status(o: *mut Obj, v: *mut i32) -> Hr { *v = d::<Response, 0>(o).status.load(Ordering::Relaxed); S_OK }
+unsafe extern "system" fn rs_put_status(o: *mut Obj, v: i32) -> Hr { d::<Response, 0>(o).status.store(v, Ordering::Relaxed); S_OK }
+unsafe extern "system" fn rs_get_version(o: *mut Obj, v: *mut i32) -> Hr { *v = d::<Response, 0>(o).version.load(Ordering::Relaxed); S_OK }
+unsafe extern "system" fn rs_put_version(o: *mut Obj, v: i32) -> Hr { d::<Response, 0>(o).version.store(v, Ordering::Relaxed); S_OK }
+unsafe extern "system" fn rs_ensure(o: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let s = d::<Response, 0>(o).status.load(Ordering::Relaxed);
+    if !(200..300).contains(&s) { *out = std::ptr::null_mut(); return (0x8019_0000u32 | s as u32 & 0xffff) as i32; }
+    c_addref::<Response, 0>(o);
+    *out = o;
+    S_OK
+}
+static RESPONSE_VT: Vtbl<21> = vt!(21, Response, 0; rs_get_content, rs_put_content, rs_headers, rs_success, rs_get_reason, rs_put_reason,
+    rs_get_request, rs_put_request, rs_get_source, rs_put_any, rs_get_status, rs_put_status, rs_get_version, rs_put_version, rs_ensure);
+static RESP_CLOSE_VT: Vtbl<7> = vt!(7, Response, 1; ok);
+unsafe extern "system" fn rs_str(o: *mut Obj, out: *mut *mut c_void) -> Hr {
+    let r = d::<Response, 2>(o);
+    *out = hs(&format!("{} {}", r.status.load(Ordering::Relaxed), r.reason.lock().unwrap()));
+    S_OK
+}
+static RESP_STR_VT: Vtbl<7> = vt!(7, Response, 2; rs_str);
+
+enum Res { None, Obj(P), Str(String), U64(u64) }
+struct OpSt { status: i32, hr: Hr, res: Res, done: P }
+struct Op { id: u32, st: Mutex<OpSt> }
+static OP_IIDS: [[(Guid, usize); 2]; 7] = [
+    [(IID_OP_RESPONSE, 0), (IID_ASYNC_INFO, 1)], [(IID_OP_REQUEST_RESULT, 0), (IID_ASYNC_INFO, 1)], [(IID_OP_BUFFER, 0), (IID_ASYNC_INFO, 1)],
+    [(IID_OP_STRING, 0), (IID_ASYNC_INFO, 1)], [(IID_OP_U64, 0), (IID_ASYNC_INFO, 1)],
+    [(IID_OP_INPUT, 0), (IID_ASYNC_INFO, 1)], [(IID_OP_BUFFER_U32, 0), (IID_ASYNC_INFO, 1)],
+];
+unsafe fn new_op(iid: Guid) -> *mut Obj {
+    static ID: AtomicU32 = AtomicU32::new(1);
+    let iids = OP_IIDS.iter().find(|e| e[0].0 == iid).unwrap();
+    make(T_OP, &[OP_VT.0.as_ptr(), INFO_VT.0.as_ptr()], iids, Op { id: ID.fetch_add(1, Ordering::Relaxed), st: Mutex::new(OpSt { status: 0, hr: S_OK, res: Res::None, done: P::null() }) })
+}
+unsafe fn done_op(iid: Guid, res: Res) -> *mut Obj { let o = new_op(iid); complete(o, Ok(res)); o }
+unsafe fn complete(op: *mut Obj, r: Result<Res, Hr>) {
+    let handler = {
+        let mut st = d::<Op, 0>(op).st.lock().unwrap();
+        if st.status != 0 { return; }
+        match r { Ok(res) => { st.status = 1; st.res = res; } Err(hr) => { st.status = 3; st.hr = hr; } }
+        std::mem::replace(&mut st.done, P::null())
+    };
+    if !handler.0.is_null() { invoke(handler.0, op); }
+}
+unsafe fn invoke(handler: *mut Obj, op: *mut Obj) {
+    let status = d::<Op, 0>(op).st.lock().unwrap().status;
+    slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, i32) -> Hr>(handler, 3)(handler, op, status);
+}
+unsafe extern "system" fn op_put_progress(_: *mut Obj, _h: *mut Obj) -> Hr { S_OK }
+unsafe extern "system" fn op_get_null(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = std::ptr::null_mut(); S_OK }
+unsafe extern "system" fn op_put_completed(o: *mut Obj, h: *mut Obj) -> Hr {
+    if h.is_null() { return E_INVALIDARG; }
+    {
+        let mut st = d::<Op, 0>(o).st.lock().unwrap();
+        if st.status == 0 { st.done = P::add(h); return S_OK; }
+    }
+    invoke(h, o);
+    S_OK
+}
+unsafe extern "system" fn op_get_completed(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<Op, 0>(o).st.lock().unwrap().done.out(); S_OK }
+unsafe extern "system" fn op_results(o: *mut Obj, out: *mut c_void) -> Hr {
+    let st = d::<Op, 0>(o).st.lock().unwrap();
+    match st.status { 1 => {} 3 => return st.hr, 2 => return 0x8000_0013u32 as i32  , _ => return 0x8000_000Eu32 as i32 }
+    match &st.res {
+        Res::Obj(p) => *(out as *mut *mut Obj) = p.out(),
+        Res::Str(s) => *(out as *mut *mut c_void) = hs(s),
+        Res::U64(n) => *(out as *mut u64) = *n,
+        Res::None => *(out as *mut usize) = 0,
+    }
+    S_OK
+}
+static OP_VT: Vtbl<11> = vt!(11, Op, 0; op_put_progress, op_get_null, op_put_completed, op_get_completed, op_results);
+unsafe extern "system" fn info_id(o: *mut Obj, v: *mut u32) -> Hr { *v = d::<Op, 1>(o).id; S_OK }
+unsafe extern "system" fn info_status(o: *mut Obj, v: *mut i32) -> Hr { *v = d::<Op, 1>(o).st.lock().unwrap().status; S_OK }
+unsafe extern "system" fn info_error(o: *mut Obj, v: *mut Hr) -> Hr { let st = d::<Op, 1>(o).st.lock().unwrap(); *v = if st.status == 3 { st.hr } else { S_OK }; S_OK }
+unsafe extern "system" fn info_cancel(o: *mut Obj) -> Hr {
+    let handler = {
+        let mut st = d::<Op, 1>(o).st.lock().unwrap();
+        if st.status != 0 { return S_OK; }
+        st.status = 2;
+        crate::diag::trace(&format!("http: cancel op {}", d::<Op, 1>(o).id));
+        std::mem::replace(&mut st.done, P::null())
+    };
+    if !handler.0.is_null() {
+        let op = P::add(face(com::<Op, 1>(o), 0));
+        std::thread::spawn(move || unsafe { mta(); invoke(handler.0, op.0); drop((handler, op)); });
+    }
+    S_OK
+}
+#[link(name = "ole32")] extern "system" { fn CoInitializeEx(r: *mut c_void, model: u32) -> Hr; }
+unsafe fn mta() { CoInitializeEx(std::ptr::null_mut(), 0); }
+static INFO_VT: Vtbl<11> = vt!(11, Op, 1; info_id, info_status, info_error, info_cancel, ok);
+
+const F_REDIRECT: usize = 0; const F_UI: usize = 1; const F_DECOMPRESS: usize = 2; const F_MAXCONN: usize = 3;
+const F_PROXY: usize = 4; const F_MAXVER: usize = 5; const F_COOKIES: usize = 6;
+struct Filter { v: [AtomicI32; 7], cache: P }
+static FILTER_IIDS: [(Guid, usize); 6] = [(IID_BPF, 0), (IID_FILTER, 1), (IID_CLOSABLE, 2), (IID_BPF2, 3), (IID_BPF3, 4), (IID_BPF4, 5)];
+unsafe fn new_filter() -> *mut Obj {
+    let cache = make(T_CACHE, &[CACHE_VT.0.as_ptr()], &CACHE_IIDS, [AtomicI32::new(0), AtomicI32::new(0)]);
+    let v = [1, 1, 1, 6, 1, 3, 0].map(AtomicI32::new);
+    make(T_FILTER, &[BPF_VT.0.as_ptr(), FILTER_VT.0.as_ptr(), FILTER_CLOSE_VT.0.as_ptr(), BPF2_VT.0.as_ptr(), BPF3_VT.0.as_ptr(), BPF4_VT.0.as_ptr()],
+        &FILTER_IIDS, Filter { v, cache: P(cache) })
+}
+unsafe extern "system" fn fb_get<const K: usize, const I: usize>(o: *mut Obj, v: *mut u8) -> Hr { *v = d::<Filter, K>(o).v[I].load(Ordering::Relaxed) as u8; S_OK }
+unsafe extern "system" fn fb_put<const K: usize, const I: usize>(o: *mut Obj, v: u8) -> Hr { d::<Filter, K>(o).v[I].store(v as i32, Ordering::Relaxed); S_OK }
+unsafe extern "system" fn fi_get<const K: usize, const I: usize>(o: *mut Obj, v: *mut i32) -> Hr { *v = d::<Filter, K>(o).v[I].load(Ordering::Relaxed); S_OK }
+unsafe extern "system" fn fi_put<const K: usize, const I: usize>(o: *mut Obj, v: i32) -> Hr { d::<Filter, K>(o).v[I].store(v, Ordering::Relaxed); S_OK }
+unsafe extern "system" fn f_cache(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<Filter, 0>(o).cache.out(); S_OK }
+unsafe extern "system" fn f_put_obj(_: *mut Obj, _v: *mut Obj) -> Hr { S_OK }
+unsafe extern "system" fn f_add_event(_: *mut Obj, _h: *mut Obj, t: *mut i64) -> Hr { *t = 1; S_OK }
+unsafe extern "system" fn f_remove_event(_: *mut Obj, _t: i64) -> Hr { S_OK }
+static BPF_VT: Vtbl<25> = vt!(25, Filter, 0;
+    fb_get::<0, F_REDIRECT>, fb_put::<0, F_REDIRECT>, fb_get::<0, F_UI>, fb_put::<0, F_UI>, fb_get::<0, F_DECOMPRESS>, fb_put::<0, F_DECOMPRESS>,
+    f_cache, f_cookie_manager, op_get_null, f_put_obj, nyi::<216>, fi_get::<0, F_MAXCONN>, fi_put::<0, F_MAXCONN>,
+    op_get_null, f_put_obj, op_get_null, f_put_obj, fb_get::<0, F_PROXY>, fb_put::<0, F_PROXY>);
+static BPF2_VT: Vtbl<8> = vt!(8, Filter, 3; fi_get::<3, F_MAXVER>, fi_put::<3, F_MAXVER>);
+static BPF3_VT: Vtbl<8> = vt!(8, Filter, 4; fi_get::<4, F_COOKIES>, fi_put::<4, F_COOKIES>);
+static BPF4_VT: Vtbl<9> = vt!(9, Filter, 5; f_add_event, f_remove_event, ok);
+static FILTER_CLOSE_VT: Vtbl<7> = vt!(7, Filter, 2; ok);
+static FILTER_VT: Vtbl<7> = vt!(7, Filter, 1; f_send);
+static CACHE_IIDS: [(Guid, usize); 1] = [(IID_CACHE_CONTROL, 0)];
+unsafe extern "system" fn cc_get<const I: usize>(o: *mut Obj, v: *mut i32) -> Hr { *v = d::<[AtomicI32; 2], 0>(o)[I].load(Ordering::Relaxed); S_OK }
+unsafe extern "system" fn cc_put<const I: usize>(o: *mut Obj, v: i32) -> Hr { d::<[AtomicI32; 2], 0>(o)[I].store(v, Ordering::Relaxed); S_OK }
+static CACHE_VT: Vtbl<10> = vt!(10, [AtomicI32; 2], 0; cc_get::<0>, cc_put::<0>, cc_get::<1>, cc_put::<1>);
+
+struct Outgoing { method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, redirect: bool, decompress: bool, cookies: bool }
+unsafe extern "system" fn f_send(o: *mut Obj, req: *mut Obj, out: *mut *mut Obj) -> Hr {
+    *out = std::ptr::null_mut();
+    let Some(r) = ours::<Request>(req, T_REQUEST) else { crate::diag::trace("http: SendRequestAsync with a foreign request"); return E_INVALIDARG };
+    let f = d::<Filter, 1>(o);
+    let mut headers = headers_list(r.headers.0);
+    let content = r.content.lock().unwrap().0;
+    let body = match ours::<Content>(content, T_CONTENT) {
+        Some(c) => { headers.extend(headers_list(c.headers.0)); c.body.all().unwrap_or_default() }
+        None if content.is_null() => Vec::new(),
+        None => { crate::diag::trace("http: foreign request content"); return E_INVALIDARG }
+    };
+    let url = obj_string(r.uri.lock().unwrap().0, 6);
+    if f.v[F_COOKIES].load(Ordering::Relaxed) != 1 && !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("Cookie")) {
+        if let Some(c) = hc::parse_url(&url).and_then(|(_, host, _, path)| hc::cookie_header(&JAR.lock().unwrap(), &host, &path)) { headers.push(("Cookie".into(), c)); }
+    }
+    let s = Outgoing {
+        method: obj_string(r.method.lock().unwrap().0, 6), url, headers, body,
+        redirect: f.v[F_REDIRECT].load(Ordering::Relaxed) != 0, decompress: f.v[F_DECOMPRESS].load(Ordering::Relaxed) != 0,
+        cookies: f.v[F_COOKIES].load(Ordering::Relaxed) != 1,
+    };
+    if s.body.is_empty() { crate::diag::trace(&format!("http: {} {}", s.method, s.url)); }
+    else {
+        let h = s.body.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+        crate::diag::trace(&format!("http: {} {} body {} bytes #{h:016x}", s.method, s.url, s.body.len()));
+    }
+    let op = new_op(IID_OP_RESPONSE);
+    let (opp, reqp) = (P::add(op), P::add(req));
+    std::thread::spawn(move || {
+        let (opp, reqp) = (opp, reqp);
+        mta();
+        let r = transfer(&s).map(|t| {
+            let (content_h, msg_h): (Vec<_>, Vec<_>) = t.headers.into_iter().partition(|(n, _)| hc::is_content_header(n));
+            let version = match t.version.as_str() { "1.0" => 1, "2" | "2.0" => 3, _ => 2 };
+            Res::Obj(P(new_response(t.status as i32, version, t.reason, new_content_body(t.body, content_h), msg_h, reqp.0)))
+        });
+        if let Err(hr) = r { crate::diag::trace(&format!("http: {} {} failed {hr:#x}", s.method, s.url)); }
+        complete(opp.0, r);
+    });
+    *out = op;
+    S_OK
+}
+
+const T_COOKIE: u32 = 26;
+const T_COOKIE_MANAGER: u32 = 27;
+const IID_COOKIE: Guid = g(0x1f5488e2, 0xcc2d, 0x4779, [0x86, 0xa7, 0x88, 0xf1, 0x06, 0x87, 0xd2, 0x49]);
+const IID_COOKIE_FACTORY: Guid = g(0x6a0585a9, 0x931c, 0x4cd1, [0xa9, 0x6d, 0xc2, 0x17, 0x01, 0x78, 0x5c, 0x5f]);
+const IID_COOKIE_MANAGER: Guid = g(0x7a431780, 0xcd4f, 0x4e57, [0xa8, 0x4a, 0x5b, 0x0a, 0x53, 0xd6, 0xbb, 0x96]);
+static JAR: Mutex<Vec<hc::Cookie>> = Mutex::new(Vec::new());
+struct Cookie { c: Mutex<hc::Cookie>, expires: Mutex<P>, flags: [AtomicI32; 2] }
+static COOKIE_IIDS: [(Guid, usize); 2] = [(IID_COOKIE, 0), (IID_STRINGABLE, 1)];
+unsafe fn ck(o: *mut Obj) -> std::sync::MutexGuard<'static, hc::Cookie> { d::<Cookie, 0>(o).c.lock().unwrap() }
+unsafe extern "system" fn ck_name(o: *mut Obj, out: *mut *mut c_void) -> Hr { *out = hs(&ck(o).name); S_OK }
+unsafe extern "system" fn ck_domain(o: *mut Obj, out: *mut *mut c_void) -> Hr { *out = hs(&ck(o).domain); S_OK }
+unsafe extern "system" fn ck_path(o: *mut Obj, out: *mut *mut c_void) -> Hr { *out = hs(&ck(o).path); S_OK }
+unsafe extern "system" fn ck_value(o: *mut Obj, out: *mut *mut c_void) -> Hr { *out = hs(&ck(o).value); S_OK }
+unsafe extern "system" fn ck_put_value(o: *mut Obj, v: *mut c_void) -> Hr { ck(o).value = hstring_to_string(v); S_OK }
+unsafe extern "system" fn ck_expires(o: *mut Obj, out: *mut *mut Obj) -> Hr { *out = d::<Cookie, 0>(o).expires.lock().unwrap().out(); S_OK }
+unsafe extern "system" fn ck_put_expires(o: *mut Obj, v: *mut Obj) -> Hr { *d::<Cookie, 0>(o).expires.lock().unwrap() = P::add(v); S_OK }
+unsafe extern "system" fn ck_flag<const I: usize>(o: *mut Obj, out: *mut u8) -> Hr { *out = d::<Cookie, 0>(o).flags[I].load(Ordering::Relaxed) as u8; S_OK }
+unsafe extern "system" fn ck_put_flag<const I: usize>(o: *mut Obj, v: u8) -> Hr { d::<Cookie, 0>(o).flags[I].store(v as i32, Ordering::Relaxed); S_OK }
+unsafe extern "system" fn ck_string(o: *mut Obj, out: *mut *mut c_void) -> Hr { let c = d::<Cookie, 1>(o).c.lock().unwrap(); *out = hs(&format!("{}={}", c.name, c.value)); S_OK }
+static COOKIE_VT: Vtbl<17> = vt!(17, Cookie, 0; ck_name, ck_domain, ck_path, ck_expires, ck_put_expires, ck_flag::<0>, ck_put_flag::<0>, ck_flag::<1>, ck_put_flag::<1>, ck_value, ck_put_value);
+static COOKIE_STR_VT: Vtbl<7> = vt!(7, Cookie, 1; ck_string);
+unsafe extern "system" fn cookie_create(_: *mut Obj, name: *mut c_void, domain: *mut c_void, path: *mut c_void, out: *mut *mut Obj) -> Hr {
+    let c = hc::Cookie { name: hstring_to_string(name), value: String::new(), domain: hstring_to_string(domain), path: hstring_to_string(path) };
+    *out = make(T_COOKIE, &[COOKIE_VT.0.as_ptr(), COOKIE_STR_VT.0.as_ptr()], &COOKIE_IIDS, Cookie { c: Mutex::new(c), expires: Mutex::new(P(std::ptr::null_mut())), flags: [AtomicI32::new(0), AtomicI32::new(0)] });
+    S_OK
+}
+static COOKIE_F1: Vtbl<7> = fvt!(7, 1; cookie_create);
+struct CookieManager;
+static COOKIE_MANAGER_IIDS: [(Guid, usize); 1] = [(IID_COOKIE_MANAGER, 0)];
+unsafe extern "system" fn cm_set(_: *mut Obj, cookie: *mut Obj, out: *mut u8) -> Hr {
+    let Some(c) = ours::<Cookie>(cookie, T_COOKIE) else { return E_INVALIDARG };
+    let c = c.c.lock().unwrap().clone();
+    let mut jar = JAR.lock().unwrap();
+    let before = jar.len();
+    jar.retain(|k| !(k.name == c.name && k.domain == c.domain && k.path == c.path));
+    let replaced = jar.len() != before;
+    crate::diag::trace(&format!("http: cookie {} for {}{}", c.name, c.domain, c.path));
+    jar.push(c);
+    if !out.is_null() { *out = replaced as u8; }
+    S_OK
+}
+unsafe extern "system" fn cm_set_third(o: *mut Obj, cookie: *mut Obj, _third: u8, out: *mut u8) -> Hr { cm_set(o, cookie, out) }
+unsafe extern "system" fn cm_delete(_: *mut Obj, cookie: *mut Obj) -> Hr {
+    let Some(c) = ours::<Cookie>(cookie, T_COOKIE) else { return E_INVALIDARG };
+    let c = c.c.lock().unwrap().clone();
+    JAR.lock().unwrap().retain(|k| !(k.name == c.name && k.domain == c.domain && k.path == c.path));
+    S_OK
+}
+static COOKIE_MANAGER_VT: Vtbl<10> = vt!(10, CookieManager, 0; cm_set, cm_set_third, cm_delete, nyi::<2709>);
+unsafe extern "system" fn f_cookie_manager(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = make(T_COOKIE_MANAGER, &[COOKIE_MANAGER_VT.0.as_ptr()], &COOKIE_MANAGER_IIDS, CookieManager); S_OK }
+
+struct Transfer { status: u16, version: String, reason: String, headers: Vec<(String, String)>, body: Arc<hc::Body> }
+#[link(name = "winhttp")]
