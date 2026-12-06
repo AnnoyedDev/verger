@@ -362,3 +362,185 @@ mod win {
     struct Swap { chain: Option<Own>, d3d: usize, w: u32, h: u32, fmt: u32 }
     struct Target { hwnd: usize, handle: usize, root: Mutex<Option<Own>>, swap: Mutex<Swap> }
     static TARGETS: LazyLock<Mutex<Vec<usize>>> = LazyLock::new(Default::default);
+
+    unsafe extern "system" fn t_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+        if *iid == IID_IUNKNOWN || *iid == IID_TARGET { return answer(o, out); }
+        miss("target", iid, out)
+    }
+    unsafe extern "system" fn t_release(o: *mut Obj) -> u32 {
+        let _dl = crate::d2d::D2dLock::new();
+        let mut list = TARGETS.lock().unwrap();
+        let n = (*(o as *mut Com<Target>)).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        if n == 0 {
+            list.retain(|&t| t != o as usize);
+            let t = Box::from_raw(o as *mut Com<Target>);
+            if t.d.handle != 0 { PORTALS.lock().unwrap().retain(|e| e.0 != o as usize); }
+        }
+        n
+    }
+    unsafe extern "system" fn t_set_root(o: *mut Obj, v: *mut Obj) -> Hr {
+        let _dl = crate::d2d::D2dLock::new();
+        if !v.is_null() && !is(v, &VISUAL_VTBL) { trace("dcomp SetRoot: foreign visual"); return E_INVALIDARG; }
+        let t = data::<Target>(o);
+        trace(&format!("dcomp SetRoot target hwnd={:#x} handle={:#x} root={v:?}", t.hwnd, t.handle));
+        let root = (!v.is_null()).then(|| Own::add(v));
+        if t.handle != 0 {
+            let mut p = PORTALS.lock().unwrap();
+            p.retain(|e| e.0 != o as usize);
+            if let Some(r) = &root { p.push((o as usize, t.handle, r.clone())); }
+        }
+        *t.root.lock().unwrap() = root;
+        S_OK
+    }
+    static TARGET_VTBL: Vtbl<4> = Vtbl([t_qi as *const (), c_addref::<Target> as *const (), t_release as *const (), t_set_root as *const ()]);
+
+    unsafe fn new_target(hwnd: usize, handle: usize) -> *mut Obj {
+        let o = new_com(&TARGET_VTBL, Target { hwnd, handle, root: Mutex::new(None), swap: Mutex::new(Swap { chain: None, d3d: 0, w: 0, h: 0, fmt: 0 }) });
+        if hwnd != 0 { TARGETS.lock().unwrap().push(o as usize); }
+        o
+    }
+    unsafe extern "system" fn create_target_hwnd(_: *mut Obj, hwnd: *mut c_void, _topmost: i32, out: *mut *mut Obj) -> Hr {
+        trace(&format!("dcomp CreateTargetForHwnd {hwnd:?}"));
+        *out = new_target(hwnd as usize, 0);
+        S_OK
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn DCompositionCreateTargetForHandle(handle: *mut c_void, out: *mut *mut Obj) -> Hr {
+        trace(&format!("dcomp CreateTargetForHandle {handle:?}"));
+        *out = new_target(0, handle as usize);
+        S_OK
+    }
+
+    unsafe fn collect(v: *mut Obj, ox: f32, oy: f32, out: &mut Vec<(Own, i32, i32)>, depth: u32) {
+        if depth > 64 { return; }
+        let (x, y, content, children, portal) = {
+            let s = vst(v);
+            if hidden(&s.effect) { return; }
+            (ox + s.x, oy + s.y, s.content.clone(), s.children.clone(), s.portal)
+        };
+        if let Some(c) = content { out.push((c, x.round() as i32, y.round() as i32)); }
+        if let Some(h) = portal {
+            for r in portal_roots(h) { collect(r.0, x, y, out, depth + 1); }
+        }
+        for c in children { collect(c.0, x, y, out, depth + 1); }
+    }
+
+    unsafe fn swapchain(t: &Target, sw: &mut Swap, d3d: *mut Obj, w: u32, h: u32, fmt: u32) -> Option<*mut Obj> {
+        if sw.chain.is_some() && (sw.d3d != d3d as usize || sw.fmt != fmt) { sw.chain = None; }
+        if sw.chain.is_none() {
+            let dx = qi(d3d, &IID_DXGI_DEVICE);
+            if dx.is_null() { return None; }
+            let dx = Own(dx);
+            let mut ad = std::ptr::null_mut();
+            slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(dx.0, 7)(dx.0, &mut ad);
+            if ad.is_null() { return None; }
+            let ad = Own(ad);
+            let mut f = std::ptr::null_mut();
+            slot::<unsafe extern "system" fn(*mut Obj, *const Guid, *mut *mut Obj) -> Hr>(ad.0, 6)(ad.0, &IID_DXGI_FACTORY2, &mut f);
+            if f.is_null() { return None; }
+            let f = Own(f);
+            let desc: [u32; 12] = [w, h, fmt, 0, 1, 0, 0x20, 1, 0, 0, 0, 0];
+            let mut sc = std::ptr::null_mut();
+            let hr = slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *mut c_void, *const [u32; 12], *const c_void, *mut Obj, *mut *mut Obj) -> Hr>(f.0, 15)(
+                f.0, d3d, t.hwnd as *mut c_void, &desc, std::ptr::null(), std::ptr::null_mut(), &mut sc);
+            trace(&format!("dcomp swapchain for hwnd {:#x} {w}x{h} fmt {fmt}: {hr:#x}", t.hwnd));
+            if hr < 0 { return None; }
+            *sw = Swap { chain: Some(Own(sc)), d3d: d3d as usize, w, h, fmt };
+        } else if (sw.w, sw.h) != (w, h) {
+            let sc = sw.chain.as_ref().unwrap().0;
+            slot::<unsafe extern "system" fn(*mut Obj, u32, u32, u32, u32, u32) -> Hr>(sc, 13)(sc, 0, w, h, 0, 0);
+            sw.w = w;
+            sw.h = h;
+        }
+        sw.chain.as_ref().map(|c| c.0)
+    }
+
+    unsafe fn render(t: &Target) -> Option<(*mut Obj, Own)> {
+        let Some(root) = t.root.lock().unwrap().clone() else { return None };
+        let mut rc = [0i32; 4];
+        if GetClientRect(t.hwnd as *mut c_void, &mut rc) == 0 { return None; }
+        let (w, h) = ((rc[2] - rc[0]).max(0) as u32, (rc[3] - rc[1]).max(0) as u32);
+        if w == 0 || h == 0 { return None; }
+        let mut list = Vec::new();
+        collect(root.0, 0.0, 0.0, &mut list, 0);
+        if FRAMES.load(Ordering::Relaxed) < 12 {
+            let items: Vec<String> = list.iter().map(|(s, x, y)| { let t = data::<Surface>(s.0).tex.lock().unwrap(); format!("{}x{}@{x},{y}", t.w, t.h) }).collect();
+            let (mut c, mut n) = ([0u16; 64], [0u16; 64]);
+            let cl = GetClassNameW(t.hwnd as *mut c_void, c.as_mut_ptr(), 64).max(0) as usize;
+            let root_w = GetAncestor(t.hwnd as *mut c_void, 2);
+            let tl = InternalGetWindowText(root_w, n.as_mut_ptr(), 64).max(0) as usize;
+            trace(&format!("dcomp render hwnd={:#x} [{}|root {root_w:?} {} visible {}] {w}x{h}: {}", t.hwnd, String::from_utf16_lossy(&c[..cl]), String::from_utf16_lossy(&n[..tl]), IsWindowVisible(root_w), items.join(" ")));
+        }
+        let Some((first, _, _)) = list.first() else { return None };
+        let d3d = data::<Surface>(first.0).d3d.clone();
+        let fmt = data::<Surface>(first.0).fmt;
+        let mut sw = t.swap.lock().unwrap();
+        let Some(sc) = swapchain(t, &mut sw, d3d.0, w, h, fmt) else { return None };
+        let mut bb = std::ptr::null_mut();
+        if slot::<unsafe extern "system" fn(*mut Obj, u32, *const Guid, *mut *mut Obj) -> Hr>(sc, 9)(sc, 0, &IID_TEXTURE2D, &mut bb) < 0 { return None; }
+        let bb = Own(bb);
+        let ctx = context(d3d.0);
+        let layers: Vec<(*mut Obj, f32, f32)> = list.iter().filter(|(s, _, _)| { let s = data::<Surface>(s.0); s.d3d.0 == d3d.0 && s.fmt == fmt })
+            .map(|(s, x, y)| (data::<Surface>(s.0).tex.lock().unwrap().tex.0, *x as f32, *y as f32)).collect();
+        let bg = [0xf3 as f32 / 255.0; 3];
+        if !crate::d2d::compose(d3d.0, bb.0, fmt, &layers, [bg[0], bg[1], bg[2], 1.0]) {
+        let mut rtv = std::ptr::null_mut();
+        if slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *const c_void, *mut *mut Obj) -> Hr>(d3d.0, 9)(d3d.0, bb.0, std::ptr::null(), &mut rtv) >= 0 {
+            let rtv = Own(rtv);
+            slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *const [f32; 4])>(ctx.0, 50)(ctx.0, rtv.0, &[0.0, 0.0, 0.0, 1.0]);
+        }
+        for (s, x, y) in &list {
+            let s = data::<Surface>(s.0);
+            if s.d3d.0 != d3d.0 { continue; }
+            if s.fmt != fmt { continue; }
+            let tex = s.tex.lock().unwrap();
+            if let Some((dx, dy, bx)) = clip_copy(*x, *y, tex.w, tex.h, w, h) { copy(ctx.0, bb.0, dx, dy, tex.tex.0, bx); }
+        }
+        }
+        if let Some(dir) = std::env::var_os("AMSHIM_DUMP") { dump(d3d.0, ctx.0, bb.0, w, h, fmt, &std::path::Path::new(&dir).join(format!("frame-{:x}.bmp", t.hwnd))); }
+        Some((sc, ctx))
+    }
+
+    pub unsafe fn dump(d3d: *mut Obj, ctx: *mut Obj, bb: *mut Obj, w: u32, h: u32, fmt: u32, path: &std::path::Path) {
+        let desc: [u32; 11] = [w, h, 1, 1, fmt, 1, 0, 3, 0, 0x20000, 0];
+        let mut st = std::ptr::null_mut();
+        if slot::<unsafe extern "system" fn(*mut Obj, *const [u32; 11], *const c_void, *mut *mut Obj) -> Hr>(d3d, 5)(d3d, &desc, std::ptr::null(), &mut st) < 0 { return; }
+        let st = Own(st);
+        slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *mut Obj)>(ctx, 47)(ctx, st.0, bb);
+        #[repr(C)]
+        struct Mapped { data: *const u8, pitch: u32, depth: u32 }
+        let mut m = Mapped { data: std::ptr::null(), pitch: 0, depth: 0 };
+        if slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, u32, u32, u32, *mut Mapped) -> Hr>(ctx, 14)(ctx, st.0, 0, 1, 0, &mut m) < 0 { return; }
+        let mut px = std::slice::from_raw_parts(m.data, m.pitch as usize * h as usize).to_vec();
+        if fmt != FMT_B8G8R8A8 { px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2)); }
+        let _ = std::fs::write(path, bmp(w, h, m.pitch as usize, &px));
+        slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, u32)>(ctx, 15)(ctx, st.0, 0);
+    }
+
+    static FRAMES: AtomicUsize = AtomicUsize::new(0);
+    static COMMIT_EVENTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    unsafe extern "system" fn commit(_: *mut Obj) -> Hr {
+        let _lock = crate::d2d::D2dLock::new();
+        let list = TARGETS.lock().unwrap();
+        if FRAMES.load(Ordering::Relaxed) < 20 { trace(&format!("dcomp Commit ({} hwnd targets)", list.len())); }
+        let frames: Vec<_> = list.iter().filter_map(|&t| render(data::<Target>(t as *mut Obj))).collect();
+        for (sc, ctx) in frames.iter().rev() {
+            slot::<unsafe extern "system" fn(*mut Obj, u32, u32) -> Hr>(*sc, 8)(*sc, 0, 0);
+            slot::<unsafe extern "system" fn(*mut Obj)>(ctx.0, 111)(ctx.0);
+        }
+        FRAMES.fetch_add(1, Ordering::Relaxed);
+        crate::diag::HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+        for &e in COMMIT_EVENTS.lock().unwrap().iter() { SetEvent(e as *mut c_void); }
+        S_OK
+    }
+    unsafe extern "system" fn d_set_commit_event(_: *mut Obj, e: *mut c_void) -> Hr {
+        trace(&format!("dcomp SetCommitCompletionEvent {e:?}"));
+        if !e.is_null() {
+            let mut d = std::ptr::null_mut();
+            DuplicateHandle(GetCurrentProcess(), e, GetCurrentProcess(), &mut d, 0, 0, 2);
+            if d.is_null() { d = e; }
+            COMMIT_EVENTS.lock().unwrap().push(d as usize);
+            SetEvent(d);
+        }
+        S_OK
