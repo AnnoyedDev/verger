@@ -124,3 +124,129 @@ mod win {
             at += n;
         }
         let d = strong_direction(&text);
+        if !dir.is_null() { *dir = d.unwrap_or(false) as u32; }
+        if !ambiguous.is_null() { *ambiguous = d.is_none() as i32; }
+        S_OK
+    }
+    static PRIVATE_ANALYZER_VTBL: Vtbl<4> = Vtbl([t_qi::<0> as *const (), t_addref::<0> as *const (), t_release::<0> as *const (), reading_direction as *const ()]);
+
+    unsafe extern "system" fn layout_axes(l: *mut Obj, axes: *const [u32; 2], n: u32, range: u64) -> Hr {
+        let pairs: Vec<(u32, f32)> = (0..n as usize).map(|i| { let a = *axes.add(i); (a[0], f32::from_bits(a[1])) }).collect();
+        let (w, st, sy) = axes_to_wws(&pairs);
+        type Set = unsafe extern "system" fn(*mut Obj, u32, u64) -> Hr;
+        let hr = slot::<Set>(l, 32)(l, w, range);
+        if hr < 0 { return hr; }
+        let hr = slot::<Set>(l, 33)(l, sy, range);
+        if hr < 0 { return hr; }
+        slot::<Set>(l, 34)(l, st, range)
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(m: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+
+    unsafe extern "system" fn add_mappings(_: *mut Obj, _fallback: *mut Obj) -> Hr { S_OK }
+
+    fn wide(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
+    static SYSTEM_FONTS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    unsafe fn family_font(coll: *mut Obj, name: &[u16], weight: u32, style: u32, stretch: u32) -> *mut Obj {
+        if coll.is_null() { return std::ptr::null_mut(); }
+        let (mut idx, mut exists) = (0u32, 0i32);
+        let mut name = name.to_vec();
+        name.push(0);
+        if slot::<unsafe extern "system" fn(*mut Obj, *const u16, *mut u32, *mut i32) -> Hr>(coll, 5)(coll, name.as_ptr(), &mut idx, &mut exists) < 0 || exists == 0 { return std::ptr::null_mut(); }
+        let mut fam = std::ptr::null_mut();
+        if slot::<unsafe extern "system" fn(*mut Obj, u32, *mut *mut Obj) -> Hr>(coll, 4)(coll, idx, &mut fam) < 0 || fam.is_null() { return std::ptr::null_mut(); }
+        let mut font = std::ptr::null_mut();
+        slot::<unsafe extern "system" fn(*mut Obj, u32, u32, u32, *mut *mut Obj) -> Hr>(fam, 7)(fam, weight, stretch, style, &mut font);
+        release(fam);
+        font
+    }
+    unsafe fn has_char(font: *mut Obj, c: u32) -> bool {
+        let mut b = 0i32;
+        !font.is_null() && slot::<unsafe extern "system" fn(*mut Obj, u32, *mut i32) -> Hr>(font, 12)(font, c, &mut b) >= 0 && b != 0
+    }
+    unsafe fn source_text<'a>(src: *mut Obj, pos: u32, len: u32) -> &'a [u16] {
+        let (mut p, mut n) = (std::ptr::null::<u16>(), 0u32);
+        if src.is_null() || slot::<unsafe extern "system" fn(*mut Obj, u32, *mut *const u16, *mut u32) -> Hr>(src, 3)(src, pos, &mut p, &mut n) < 0 || p.is_null() { return &[]; }
+        std::slice::from_raw_parts(p, n.min(len) as usize)
+    }
+    const FALLBACK_FAMILIES: [&str; 6] = ["Noto Sans CJK JP", "Yu Gothic UI", "Meiryo UI", "MS Gothic", "Noto Sans CJK SC", "Droid Sans Fallback"];
+    unsafe fn font_for_char(c: u32, weight: u32, style: u32, stretch: u32) -> *mut Obj {
+        let system = SYSTEM_FONTS.get().map_or(std::ptr::null_mut(), |&c| c as *mut Obj);
+        if system.is_null() { return std::ptr::null_mut(); }
+        for name in script_family(c).into_iter().chain(FALLBACK_FAMILIES) {
+            let f = family_font(system, &wide(name), weight, style, stretch);
+            if has_char(f, c) { return f; }
+            if !f.is_null() { release(f); }
+        }
+        std::ptr::null_mut()
+    }
+    unsafe fn map_run(src: *mut Obj, pos: u32, len: u32, base: *mut Obj, family: *const u16, weight: u32, style: u32, stretch: u32) -> (*mut Obj, u32) {
+        let primary = pick_font(base, family, weight, style, stretch);
+        let text = source_text(src, pos, len);
+        if text.is_empty() || primary.is_null() { return (primary, len); }
+        let (n, covered) = split_run(text, |c| c < 0x20 || is_private_use(c) || is_ignorable(c) || has_char(primary, c));
+        if covered { return (primary, n as u32); }
+        let c0 = chars(text).next().map_or(0, |c| c.0);
+        let alt = font_for_char(c0, weight, style, stretch);
+        static TOLD: std::sync::Once = std::sync::Once::new();
+        TOLD.call_once(|| crate::diag::trace(&format!("dwrite: fallback for U+{c0:04X}: {}", if alt.is_null() { "none" } else { "found" })));
+        if alt.is_null() { return (primary, n as u32); }
+        release(primary);
+        let (m, _) = split_run(&text[..n], |c| !has_char(alt, c));
+        (alt, m as u32)
+    }
+    unsafe extern "system" fn map_characters(_: *mut Obj, src: *mut Obj, pos: u32, len: u32, base: *mut Obj, family: *const u16,
+        weight: u32, style: u32, stretch: u32, mapped_len: *mut u32, font: *mut *mut Obj, scale: *mut f32) -> Hr {
+        let (f, n) = map_run(src, pos, len, base, family, weight, style, stretch);
+        *font = f;
+        *mapped_len = n.max(1).min(len);
+        *scale = 1.0;
+        S_OK
+    }
+    const IID_IDWRITEFONTFALLBACK1: Guid = Guid(0x2397599d, 0xdd0d, 0x4681, [0xbd, 0x6a, 0xf4, 0xf3, 0x1e, 0xaa, 0xde, 0x77]);
+    const IID_IDWRITEFONTFACE5: Guid = Guid(0x98eff3a5, 0xb667, 0x479a, [0xb1, 0x45, 0xe2, 0xfa, 0x5b, 0x9f, 0xdc, 0x29]);
+    unsafe extern "system" fn map_characters1(_: *mut Obj, src: *mut Obj, pos: u32, len: u32, base: *mut Obj, family: *const u16,
+        axes: *const [u32; 2], n: u32, mapped_len: *mut u32, scale: *mut f32, face: *mut *mut Obj) -> Hr {
+        let pairs: Vec<(u32, f32)> = (0..n as usize).map(|i| { let a = *axes.add(i); (a[0], f32::from_bits(a[1])) }).collect();
+        let (w, st, sy) = axes_to_wws(&pairs);
+        let (f, n) = map_run(src, pos, len, base, family, w, sy, st);
+        *face = std::ptr::null_mut();
+        if !f.is_null() {
+            let mut ff = std::ptr::null_mut();
+            if slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(f, 13)(f, &mut ff) >= 0 && !ff.is_null() {
+                *face = qi(ff, &IID_IDWRITEFONTFACE5);
+                release(ff);
+            }
+            release(f);
+        }
+        *mapped_len = n.max(1).min(len);
+        *scale = 1.0;
+        S_OK
+    }
+    unsafe fn patch_fallback(fb: *mut Obj) {
+        patch_vtbl(fb, 3, map_characters as *const ());
+        let f1 = qi(fb, &IID_IDWRITEFONTFALLBACK1);
+        if !f1.is_null() { patch_vtbl(f1, 4, map_characters1 as *const ()); release(f1); }
+    }
+    unsafe fn pick_font(base: *mut Obj, family: *const u16, weight: u32, style: u32, stretch: u32) -> *mut Obj {
+        let name: Vec<u16> = if family.is_null() { Vec::new() } else { std::slice::from_raw_parts(family, (0..).take_while(|&i| *family.add(i) != 0).count()).to_vec() };
+        let system = SYSTEM_FONTS.get().map_or(std::ptr::null_mut(), |&c| c as *mut Obj);
+        let mut f = family_font(base, &name, weight, style, stretch);
+        if f.is_null() { f = family_font(system, &name, weight, style, stretch); }
+        for alt in ["Segoe UI", "Tahoma", "Liberation Sans", "DejaVu Sans", "Arial"] {
+            if !f.is_null() { break; }
+            f = family_font(system, &wide(alt), weight, style, stretch);
+        }
+        if f.is_null() && !system.is_null() {
+            let mut fam = std::ptr::null_mut();
+            if slot::<unsafe extern "system" fn(*mut Obj, u32, *mut *mut Obj) -> Hr>(system, 4)(system, 0, &mut fam) >= 0 && !fam.is_null() {
+                slot::<unsafe extern "system" fn(*mut Obj, u32, u32, u32, *mut *mut Obj) -> Hr>(fam, 7)(fam, weight, stretch, style, &mut f);
+                release(fam);
+            }
+        }
+        f
+    }
