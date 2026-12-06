@@ -234,3 +234,121 @@ static void patch_slot(ULONG_PTR *slot, void *fn)
 {
     DWORD old;
     if (*slot == (ULONG_PTR)fn || !VirtualProtect(slot, 8, PAGE_READWRITE, &old)) return;
+    *slot = (ULONG_PTR)fn;
+    VirtualProtect(slot, 8, old, &old);
+}
+
+static void patch_table(BYTE *base, const char *dll, IMAGE_THUNK_DATA *names, IMAGE_THUNK_DATA *iat)
+{
+    for (; names->u1.AddressOfData; names++, iat++) {
+        if (IMAGE_SNAP_BY_ORDINAL(names->u1.Ordinal)) {
+            for (size_t i = 0; i < sizeof(ordfixes) / sizeof(*ordfixes); i++)
+                if (ordfixes[i].fn && IMAGE_ORDINAL(names->u1.Ordinal) == ordfixes[i].ord && !lstrcmpiA(dll, ordfixes[i].dll))
+                    patch_slot(&iat->u1.Function, ordfixes[i].fn);
+            continue;
+        }
+        const char *n = (const char *)((IMAGE_IMPORT_BY_NAME *)(base + names->u1.AddressOfData))->Name;
+        for (size_t i = 0; i < sizeof(fixes) / sizeof(*fixes); i++)
+            if (fixes[i].fn && !strcmp(n, fixes[i].name)) patch_slot(&iat->u1.Function, fixes[i].fn);
+    }
+}
+static BOOL patch_module(BYTE *base)
+{
+    BOOL bound = TRUE;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (dir->VirtualAddress)
+        for (IMAGE_IMPORT_DESCRIPTOR *d = (void *)(base + dir->VirtualAddress); d->Name; d++)
+            if (d->OriginalFirstThunk) {
+                IMAGE_THUNK_DATA *names = (void *)(base + d->OriginalFirstThunk), *iat = (void *)(base + d->FirstThunk);
+                size_t n = 0;
+                while (names[n].u1.AddressOfData) n++;
+                bound = !n || iat[n - 1].u1.Function != names[n - 1].u1.AddressOfData;
+                patch_table(base, (const char *)base + d->Name, names, iat);
+            }
+    dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+    if (dir->VirtualAddress)
+        for (IMAGE_DELAYLOAD_DESCRIPTOR *d = (void *)(base + dir->VirtualAddress); d->DllNameRVA; d++)
+            if (d->Attributes.RvaBased && d->ImportNameTableRVA)
+                patch_table(base, (const char *)base + d->DllNameRVA, (void *)(base + d->ImportNameTableRVA), (void *)(base + d->ImportAddressTableRVA));
+    return bound;
+}
+
+static BYTE *patched[1024];
+static size_t npatched;
+static BOOL is_patched(BYTE *base)
+{
+    for (size_t i = 0; i < npatched; i++) if (patched[i] == base) return TRUE;
+    return FALSE;
+}
+static void patch_all(void)
+{
+    HMODULE mods[1024];
+    DWORD n;
+    if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &n)) return;
+    for (DWORD i = 0; i < n / sizeof(HMODULE); i++)
+        if (!is_patched((BYTE *)mods[i]) && patch_module((BYTE *)mods[i]) && npatched < 1024) patched[npatched++] = (BYTE *)mods[i];
+}
+
+static void CALLBACK on_dll(ULONG reason, const void *data, void *ctx)
+{
+    if (reason == 2) {
+        BYTE *base = ((BYTE *const *)data)[3];
+        for (size_t i = 0; i < npatched; i++) if (patched[i] == base) { patched[i] = patched[--npatched]; break; }
+        return;
+    }
+    patch_all();
+}
+
+static const struct { const char *dll, *name; } procfixes[] = {
+    {"coremessaging.dll", "GetDispatcherQueueForCurrentThread"},
+    {"win32u.dll", "NtCreateCompositionInputSink"},
+    {"win32u.dll", "NtCloseCompositionInputSink"},
+    {"user32.dll", "EnableMouseInPointerForThread"},
+    {"user32.dll", "GetPointerInfo"},
+    {"user32.dll", "GetPointerType"},
+    {"user32.dll", "GetPointerFrameInfo"},
+    {"kernelbase.dll", "RaiseFailFastException"},
+    {"kernel32.dll", "RaiseFailFastException"},
+    {"msctf.dll", "TF_Notify"},
+};
+static FARPROC (WINAPI *real_GetProcAddress)(HMODULE, LPCSTR);
+static FARPROC WINAPI my_GetProcAddress(HMODULE m, LPCSTR name)
+{
+    char path[MAX_PATH];
+    if (!IS_INTRESOURCE(name) && GetModuleFileNameA(m, path, MAX_PATH)) {
+        const char *base = strrchr(path, '\\') ? strrchr(path, '\\') + 1 : path;
+        for (size_t i = 0; i < sizeof(procfixes) / sizeof(*procfixes); i++) {
+            if (lstrcmpiA(base, procfixes[i].dll) || strcmp(name, procfixes[i].name)) continue;
+            for (size_t j = 0; j < sizeof(fixes) / sizeof(*fixes); j++)
+                if (fixes[j].fn && !strcmp(fixes[j].name, name)) return (FARPROC)fixes[j].fn;
+        }
+    }
+    return real_GetProcAddress(m, name);
+}
+
+static void missing_init(void)
+{
+    real_GetProcAddress = (void *)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "GetProcAddress");
+    real_Sleep = (void *)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "Sleep");
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    NTSTATUS_ (WINAPI *reg)(ULONG, void *, void *, void **) = (void *)GetProcAddress(nt, "LdrRegisterDllNotification");
+    void *cookie;
+    pNtSetIoCompletion = (setiocompl_fn)GetProcAddress(nt, "NtSetIoCompletion");
+    HMODULE cb = LoadLibraryW(L"combase.dll");
+    for (size_t i = 0; i < sizeof(fixes) / sizeof(*fixes); i++)
+        if (!fixes[i].fn && !strncmp(fixes[i].name, "HSTRING_User", 12)) {
+            char n[64]; lstrcpynA(n, fixes[i].name, lstrlenA(fixes[i].name) - 1);
+            fixes[i].fn = (void *)GetProcAddress(cb, n);
+        }
+    HMODULE alpc = LoadLibraryW(L"amshim.dll");
+    if (!alpc) OutputDebugStringA("pkgshim: amshim.dll missing, WinUI will fail fast\n");
+    for (size_t i = 0; alpc && i < sizeof(fixes) / sizeof(*fixes); i++)
+        if (!fixes[i].fn) fixes[i].fn = (void *)GetProcAddress(alpc, fixes[i].name);
+    for (size_t i = 0; alpc && i < sizeof(ordfixes) / sizeof(*ordfixes); i++)
+        ordfixes[i].fn = (void *)GetProcAddress(alpc, ordfixes[i].name);
+    void (WINAPI *init_d2d)(void) = alpc ? (void *)GetProcAddress(alpc, "amshim_init_d2d") : NULL;
+    if (init_d2d) init_d2d();
+    if (reg) reg(0, on_dll, NULL, &cookie);
+    patch_all();
+}
