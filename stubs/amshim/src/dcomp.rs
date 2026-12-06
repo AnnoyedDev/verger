@@ -180,3 +180,185 @@ mod win {
         if hr < 0 { trace(&format!("dcomp BeginDraw wants {}", gs(&*iid))); return hr; }
         if FRAMES.load(Ordering::Relaxed) < 5 { trace(&format!("dcomp BeginDraw {o:?} -> {:?} as {} rect {:?}", *out, gs(&*iid), rect.as_ref())); }
         if !off.is_null() { *off = if rect.is_null() { [0, 0] } else { [(*rect)[0], (*rect)[1]] }; }
+        if !rect.is_null() { crate::d3d::set_guard(t.tex.0, Some(*rect)); }
+        S_OK
+    }
+    unsafe extern "system" fn s_end(o: *mut Obj) -> Hr {
+        let _dl = crate::d2d::D2dLock::new();
+        crate::d3d::remove_guard(data::<Surface>(o).tex.lock().unwrap().tex.0);
+        S_OK
+    }
+    unsafe extern "system" fn s_scroll(_: *mut Obj) -> Hr { trace("dcomp Surface::Scroll ignored"); S_OK }
+    unsafe extern "system" fn s_resize(o: *mut Obj, w: u32, h: u32) -> Hr {
+        let _dl = crate::d2d::D2dLock::new();
+        let s = data::<Surface>(o);
+        let mut t = s.tex.lock().unwrap();
+        if (t.w, t.h) == (w, h) { return S_OK; }
+        let new = match texture(s.d3d.0, w, h, s.fmt) { Ok(n) => n, Err(hr) => return hr };
+        let ctx = context(s.d3d.0);
+        copy(ctx.0, new.0, 0, 0, t.tex.0, [0, 0, t.w.min(w).max(1), t.h.min(h).max(1)]);
+        *t = Tex { tex: new, w, h };
+        S_OK
+    }
+    static SURFACE_VTBL: Vtbl<10> = Vtbl([
+        s_qi as *const (), c_addref::<Surface> as *const (), c_release::<Surface> as *const (),
+        s_begin as *const (), s_end as *const (), ok as *const (), ok as *const (), s_scroll as *const (),
+        s_resize as *const (), ok as *const (),
+    ]);
+
+    unsafe fn inner(o: *mut Obj) -> *mut Obj { data::<Own>(o).0 }
+    unsafe extern "system" fn i_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+        if *iid == IID_SURFACE_INTERNAL { return answer(o, out); }
+        s_qi(inner(o), iid, out)
+    }
+    unsafe extern "system" fn i_begin(o: *mut Obj, rect: *const [i32; 4], iid: *const Guid, out: *mut *mut Obj, off: *mut [i32; 2]) -> Hr { s_begin(inner(o), rect, iid, out, off) }
+    unsafe extern "system" fn i_end(o: *mut Obj) -> Hr { s_end(inner(o)) }
+    unsafe extern "system" fn i_scroll(o: *mut Obj) -> Hr { s_scroll(inner(o)) }
+    unsafe extern "system" fn i_resize(o: *mut Obj, w: u32, h: u32) -> Hr { s_resize(inner(o), w, h) }
+    unsafe extern "system" fn i_other<const S: usize>(_: *mut Obj) -> Hr { trace(&format!("dcomp SurfacePartner slot {S} not implemented")); E_NOTIMPL }
+    static SURF_INTERNAL_VTBL: Vtbl<15> = Vtbl([
+        i_qi as *const (), c_addref::<Own> as *const (), c_release::<Own> as *const (),
+        i_begin as *const (), i_end as *const (), ok as *const (), ok as *const (), i_scroll as *const (),
+        i_begin as *const (), i_begin as *const (), i_resize as *const (), i_other::<11> as *const (), i_other::<12> as *const (),
+        i_other::<13> as *const (), i_other::<14> as *const (),
+    ]);
+
+    unsafe fn new_surface(d3d: &Own, w: u32, h: u32, fmt: u32, out: *mut *mut Obj) -> Hr {
+        trace(&format!("dcomp CreateSurface {w}x{h} fmt {fmt}"));
+        let fmt = if fmt == 0 { FMT_B8G8R8A8 } else { fmt };
+        match texture(d3d.0, w, h, fmt) {
+            Ok(tex) => { *out = new_com(&SURFACE_VTBL, Surface { d3d: d3d.clone(), fmt, tex: Mutex::new(Tex { tex, w, h }) }); S_OK }
+            Err(hr) => { *out = std::ptr::null_mut(); hr }
+        }
+    }
+
+    unsafe fn d3d_of(dev: *mut Obj) -> Option<Own> {
+        if !dev.is_null() {
+            let d = qi(dev, &IID_D3D11_DEVICE);
+            if !d.is_null() { return Some(Own(d)); }
+            trace("dcomp rendering device is not a D3D11 device");
+        }
+        static OWN: LazyLock<Option<Own>> = LazyLock::new(|| unsafe {
+            let mut d = std::ptr::null_mut();
+            let hr = crate::d3d::create_device(std::ptr::null_mut(), 1, std::ptr::null_mut(), 0x20, std::ptr::null(), 0, 7, &mut d,
+                                       std::ptr::null_mut(), std::ptr::null_mut());
+            if hr < 0 { None } else { Some(Own(d)) }
+        });
+        OWN.clone()
+    }
+
+    struct Factory { d3d: Own }
+    unsafe extern "system" fn f_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+        if *iid == IID_IUNKNOWN || *iid == IID_SURFACE_FACTORY { return answer(o, out); }
+        miss("surface factory", iid, out)
+    }
+    unsafe extern "system" fn f_create(o: *mut Obj, w: u32, h: u32, fmt: u32, _alpha: u32, out: *mut *mut Obj) -> Hr {
+        new_surface(&data::<Factory>(o).d3d, w, h, fmt, out)
+    }
+    static FACTORY_VTBL: Vtbl<5> = Vtbl([
+        f_qi as *const (), c_addref::<Factory> as *const (), c_release::<Factory> as *const (), f_create as *const (), f_create as *const (),
+    ]);
+
+    #[derive(Default)]
+    struct VisualState { x: f32, y: f32, content: Option<Own>, children: Vec<Own>, portal: Option<usize>, effect: Option<Own> }
+    struct Visual { st: Mutex<VisualState> }
+
+    unsafe extern "system" fn v_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+        let i = *iid;
+        if i == IID_IUNKNOWN || i == IID_VISUAL || i == IID_VISUAL2 || i == IID_VISUAL_DEBUG || i == IID_VISUAL3 || i == IID_VISUAL_PARTNER { return answer(o, out); }
+        miss("visual", iid, out)
+    }
+    unsafe fn vst<'a>(o: *mut Obj) -> std::sync::MutexGuard<'a, VisualState> { data::<Visual>(o).st.lock().unwrap() }
+    unsafe extern "system" fn v_x(o: *mut Obj, x: f32) -> Hr { vst(o).x = x; S_OK }
+    unsafe extern "system" fn v_y(o: *mut Obj, y: f32) -> Hr { vst(o).y = y; S_OK }
+    unsafe extern "system" fn v_content(o: *mut Obj, c: *mut Obj) -> Hr {
+        let _dl = crate::d2d::D2dLock::new();
+        trace(&format!("dcomp SetContent visual {o:?} <- {c:?}"));
+        let c = if is(c, &SURF_INTERNAL_VTBL) { inner(c) } else { c };
+        vst(o).content = if c.is_null() { None } else if is(c, &SURFACE_VTBL) { Some(Own::add(c)) } else {
+            trace("dcomp SetContent: unsupported content (not one of our surfaces)");
+            None
+        };
+        S_OK
+    }
+    unsafe extern "system" fn v_effect(o: *mut Obj, e: *mut Obj) -> Hr {
+        let _dl = crate::d2d::D2dLock::new();
+        vst(o).effect = if !e.is_null() && is(e, &EFFECT_VTBL) { Some(Own::add(e)) } else { None };
+        S_OK
+    }
+    unsafe extern "system" fn v_add(o: *mut Obj, v: *mut Obj, above: i32, reference: *mut Obj) -> Hr {
+        let _dl = crate::d2d::D2dLock::new();
+        if !is(v, &VISUAL_VTBL) { trace("dcomp AddVisual: foreign visual"); return E_INVALIDARG; }
+        let mut s = vst(o);
+        let ids: Vec<usize> = s.children.iter().map(|c| c.0 as usize).collect();
+        let at = insert_index(&ids, above != 0, (!reference.is_null()).then_some(reference as usize));
+        trace(&format!("dcomp AddVisual {o:?} += {v:?} at {at}"));
+        s.children.insert(at, Own::add(v));
+        S_OK
+    }
+    unsafe extern "system" fn v_remove(o: *mut Obj, v: *mut Obj) -> Hr {
+        let _dl = crate::d2d::D2dLock::new();
+        let mut s = vst(o);
+        match s.children.iter().position(|c| c.0 == v) { Some(i) => { s.children.remove(i); S_OK } None => E_INVALIDARG }
+    }
+    unsafe extern "system" fn v_remove_all(o: *mut Obj) -> Hr { let _dl = crate::d2d::D2dLock::new(); vst(o).children.clear(); S_OK }
+    unsafe extern "system" fn visual_partner<const S: usize>(_: *mut Obj) -> Hr {
+        static SEEN: std::sync::Mutex<u128> = std::sync::Mutex::new(0);
+        let mut seen = SEEN.lock().unwrap();
+        if *seen & (1 << S) == 0 { *seen |= 1 << S; trace(&format!("dcomp VisualPartner slot {S} ignored")); }
+        S_OK
+    }
+    macro_rules! visual_stubs { ($v:ident; $($s:literal)*) => { $( $v[$s] = visual_partner::<$s> as *const (); )* } }
+    static VISUAL_VTBL: Vtbl<80> = {
+        let mut v = [ok as *const (); 80];
+        visual_stubs!(v; 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
+                         64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79);
+        v[0] = v_qi as *const ();
+        v[1] = c_addref::<Visual> as *const ();
+        v[2] = c_release::<Visual> as *const ();
+        v[4] = v_x as *const ();
+        v[6] = v_y as *const ();
+        v[10] = v_effect as *const ();
+        v[15] = v_content as *const ();
+        v[16] = v_add as *const ();
+        v[17] = v_remove as *const ();
+        v[18] = v_remove_all as *const ();
+        Vtbl(v)
+    };
+    unsafe extern "system" fn create_visual(_: *mut Obj, out: *mut *mut Obj) -> Hr {
+        *out = new_com(&VISUAL_VTBL, Visual { st: Mutex::new(VisualState::default()) });
+        S_OK
+    }
+
+    static PORTALS: Mutex<Vec<(usize, usize, Own)>> = Mutex::new(Vec::new());
+
+    pub unsafe fn same_object(a: usize, b: usize) -> bool {
+        if a == b { return true; }
+        static CMP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let f = *CMP.get_or_init(|| {
+            let name: Vec<u16> = "kernelbase.dll\0".encode_utf16().collect();
+            GetProcAddress(LoadLibraryW(name.as_ptr()), b"CompareObjectHandles\0".as_ptr()) as usize
+        });
+        f != 0 && std::mem::transmute::<usize, unsafe extern "system" fn(usize, usize) -> i32>(f)(a, b) != 0
+    }
+    unsafe fn portal_roots(handle: usize) -> Vec<Own> {
+        PORTALS.lock().unwrap().iter().filter(|e| same_object(e.1, handle)).map(|e| e.2.clone()).collect()
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn DCompositionCreateSharedVisualHandle(out: *mut *mut c_void) -> Hr {
+        *out = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+        trace(&format!("dcomp CreateSharedVisualHandle -> {:?}", *out));
+        if (*out).is_null() { E_FAIL } else { S_OK }
+    }
+
+    pub unsafe fn visual_for_handle(handle: *mut c_void) -> *mut Obj {
+        let mut v = std::ptr::null_mut();
+        create_visual(std::ptr::null_mut(), &mut v);
+        vst(v).portal = Some(handle as usize);
+        v
+    }
+
+    struct Swap { chain: Option<Own>, d3d: usize, w: u32, h: u32, fmt: u32 }
+    struct Target { hwnd: usize, handle: usize, root: Mutex<Option<Own>>, swap: Mutex<Swap> }
+    static TARGETS: LazyLock<Mutex<Vec<usize>>> = LazyLock::new(Default::default);
