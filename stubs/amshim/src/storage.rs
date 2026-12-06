@@ -108,3 +108,113 @@ struct File { vtbl: *const *const (), item: *const *const (), refs: AtomicU32, p
 
 unsafe fn new_file(path: String) -> *mut Obj {
     Box::into_raw(Box::new(File { vtbl: FILE_VTBL.0.as_ptr(), item: ITEM_VTBL.0.as_ptr(), refs: AtomicU32::new(1), path, folder: false })) as *mut Obj
+}
+pub unsafe fn new_folder(path: String) -> *mut Obj {
+    Box::into_raw(Box::new(File { vtbl: FOLDER_VTBL.0.as_ptr(), item: ITEM_VTBL.0.as_ptr(), refs: AtomicU32::new(1), path, folder: true })) as *mut Obj
+}
+unsafe fn file_of_item(o: *mut Obj) -> *mut Obj { (o as *mut *const *const ()).sub(1) as *mut Obj }
+unsafe extern "system" fn f_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+    let f = &*(o as *mut File);
+    let i = *iid;
+    let own = if f.folder { IID_STORAGE_FOLDER } else { IID_STORAGE_FILE };
+    *out = if i == IID_IUNKNOWN || i == IID_IINSPECTABLE || i == own || i == IID_AGILE { o }
+        else if i == IID_STORAGE_ITEM { &f.item as *const _ as *mut Obj }
+        else { trace_iid("StorageFile", &i); *out = std::ptr::null_mut(); return E_NOINTERFACE };
+    f.refs.fetch_add(1, Ordering::Relaxed);
+    S_OK
+}
+unsafe extern "system" fn f_addref(o: *mut Obj) -> u32 { (*(o as *mut File)).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+unsafe extern "system" fn f_release(o: *mut Obj) -> u32 {
+    let n = (*(o as *mut File)).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if n == 0 { drop(Box::from_raw(o as *mut File)); }
+    n
+}
+unsafe extern "system" fn f_name(o: *mut Obj, s: *mut *mut c_void) -> Hr {
+    let p = &(*(o as *mut File)).path;
+    *s = std::mem::ManuallyDrop::new(HString::new(p.rsplit('\\').next().unwrap_or(p))).0;
+    S_OK
+}
+unsafe extern "system" fn f_path(o: *mut Obj, s: *mut *mut c_void) -> Hr { *s = std::mem::ManuallyDrop::new(HString::new(&(*(o as *mut File)).path)).0; S_OK }
+unsafe extern "system" fn f_type(o: *mut Obj, s: *mut *mut c_void) -> Hr {
+    let p = &(*(o as *mut File)).path;
+    let ext = p.rsplit('\\').next().and_then(|n| n.rfind('.').map(|i| &n[i..])).unwrap_or("");
+    *s = std::mem::ManuallyDrop::new(HString::new(ext)).0;
+    S_OK
+}
+unsafe extern "system" fn f_attrs(o: *mut Obj, a: *mut u32) -> Hr { *a = if (*(o as *mut File)).folder { 0x10 } else { 0x80 }; S_OK }
+unsafe extern "system" fn f_unimpl<const S: usize>(_: *mut Obj) -> Hr {
+    crate::diag::trace(&format!("StorageFile slot {S} not implemented"));
+    E_NOTIMPL
+}
+unsafe extern "system" fn it_unimpl<const S: usize>(_: *mut Obj) -> Hr {
+    crate::diag::trace(&format!("StorageFile IStorageItem slot {S} not implemented"));
+    E_NOTIMPL
+}
+unsafe extern "system" fn d_unimpl<const S: usize>(_: *mut Obj) -> Hr {
+    crate::diag::trace(&format!("StorageFolder slot {S} not implemented"));
+    E_NOTIMPL
+}
+fn io_hr(e: std::io::Error) -> Hr {
+    match e.kind() { std::io::ErrorKind::NotFound => NOT_FOUND, std::io::ErrorKind::AlreadyExists => ALREADY_EXISTS, _ => e.raw_os_error().map_or(E_FAIL, |c| (0x8007_0000u32 | c as u32 & 0xffff) as i32) }
+}
+unsafe fn create_child(o: *mut Obj, name: *mut c_void, options: i32, dir: bool, out: *mut *mut Obj) -> Hr {
+    let base = (*(o as *mut File)).path.clone();
+    let name = hstring_to_string(name);
+    let exists = |n: &str| std::path::Path::new(&format!("{base}\\{n}")).exists();
+    let name = if options == 0 { crate::uri::unique_name(&name, exists) } else { name };
+    let path = format!("{base}\\{name}");
+    let r = match (exists(&name), options) {
+        (true, 2) => Err(ALREADY_EXISTS),
+        (true, 3) => Ok(()),
+        _ if dir => std::fs::create_dir_all(&path).map_err(io_hr),
+        (true, 1) | (false, _) => std::fs::write(&path, b"").map_err(io_hr),
+        _ => Ok(()),
+    };
+    crate::diag::trace(&format!("StorageFolder create {} {path}: {r:?}", if dir { "folder" } else { "file" }));
+    *out = match r {
+        Ok(()) if dir => new_op(IID_OP_FOLDER, new_folder(path), S_OK),
+        Ok(()) => new_op(IID_OP_FILE, new_file(path), S_OK),
+        Err(hr) => new_op(if dir { IID_OP_FOLDER } else { IID_OP_FILE }, std::ptr::null_mut(), hr),
+    };
+    S_OK
+}
+unsafe extern "system" fn d_create_file(o: *mut Obj, n: *mut c_void, out: *mut *mut Obj) -> Hr { create_child(o, n, 2, false, out) }
+unsafe extern "system" fn d_create_file_opt(o: *mut Obj, n: *mut c_void, opt: i32, out: *mut *mut Obj) -> Hr { create_child(o, n, opt, false, out) }
+unsafe extern "system" fn d_create_folder(o: *mut Obj, n: *mut c_void, out: *mut *mut Obj) -> Hr { create_child(o, n, 2, true, out) }
+unsafe extern "system" fn d_create_folder_opt(o: *mut Obj, n: *mut c_void, opt: i32, out: *mut *mut Obj) -> Hr { create_child(o, n, opt, true, out) }
+unsafe fn get_child(o: *mut Obj, name: *mut c_void, kind: u8, out: *mut *mut Obj) -> Hr {
+    let path = format!("{}\\{}", (*(o as *mut File)).path, hstring_to_string(name));
+    let md = std::fs::metadata(&path);
+    let iid = [IID_OP_FILE, IID_OP_FOLDER, IID_OP_ITEM][kind as usize];
+    *out = match md {
+        Ok(m) if m.is_dir() && kind != 0 => {
+            let f = new_folder(path);
+            if kind == 2 { let it = qi(f, &IID_STORAGE_ITEM); release(f); new_op(iid, it, S_OK) } else { new_op(iid, f, S_OK) }
+        }
+        Ok(m) if !m.is_dir() && kind != 1 => {
+            let f = new_file(path);
+            if kind == 2 { let it = qi(f, &IID_STORAGE_ITEM); release(f); new_op(iid, it, S_OK) } else { new_op(iid, f, S_OK) }
+        }
+        _ => new_op(iid, std::ptr::null_mut(), NOT_FOUND),
+    };
+    S_OK
+}
+unsafe extern "system" fn d_get_file(o: *mut Obj, n: *mut c_void, out: *mut *mut Obj) -> Hr { get_child(o, n, 0, out) }
+unsafe extern "system" fn d_get_folder(o: *mut Obj, n: *mut c_void, out: *mut *mut Obj) -> Hr { get_child(o, n, 1, out) }
+unsafe extern "system" fn d_get_item(o: *mut Obj, n: *mut c_void, out: *mut *mut Obj) -> Hr { get_child(o, n, 2, out) }
+static FOLDER_VTBL: Vtbl<16> = Vtbl([
+    f_qi as *const (), f_addref as *const (), f_release as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    d_create_file as *const (), d_create_file_opt as *const (), d_create_folder as *const (), d_create_folder_opt as *const (),
+    d_get_file as *const (), d_get_folder as *const (), d_get_item as *const (), d_unimpl::<13> as *const (), d_unimpl::<14> as *const (), d_unimpl::<15> as *const (),
+]);
+static FILE_VTBL: Vtbl<18> = Vtbl([
+    f_qi as *const (), f_addref as *const (), f_release as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    f_type as *const (), f_unimpl::<7> as *const (), f_unimpl::<8> as *const (), f_unimpl::<9> as *const (), f_unimpl::<10> as *const (),
+    f_unimpl::<11> as *const (), f_unimpl::<12> as *const (), f_unimpl::<13> as *const (), f_unimpl::<14> as *const (), f_unimpl::<15> as *const (),
+    f_unimpl::<16> as *const (), f_unimpl::<17> as *const (),
+]);
+unsafe extern "system" fn it_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr { f_qi(file_of_item(o), iid, out) }
+unsafe extern "system" fn it_addref(o: *mut Obj) -> u32 { f_addref(file_of_item(o)) }
+unsafe extern "system" fn it_release(o: *mut Obj) -> u32 { f_release(file_of_item(o)) }
+unsafe extern "system" fn it_name(o: *mut Obj, s: *mut *mut c_void) -> Hr { f_name(file_of_item(o), s) }
+unsafe extern "system" fn it_path(o: *mut Obj, s: *mut *mut c_void) -> Hr { f_path(file_of_item(o), s) }
