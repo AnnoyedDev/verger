@@ -187,3 +187,97 @@ static WEAK_REF: Obj = Obj { vtbl: WEAK_REF_VTBL.0.as_ptr() };
 unsafe fn package_folder(name: &str, out: *mut *mut Obj) -> Hr {
     if out.is_null() { return E_INVALIDARG; }
     let Some(base) = std::env::var_os("LOCALAPPDATA") else { *out = std::ptr::null_mut(); return E_FAIL };
+    let dir = std::path::PathBuf::from(base).join("Packages").join("AppleInc.AppleMusicWin_nzyj5cx40ttqa").join(name);
+    if std::fs::create_dir_all(&dir).is_err() { *out = std::ptr::null_mut(); return E_FAIL; }
+    *out = crate::storage::new_folder(dir.to_string_lossy().into_owned());
+    S_OK
+}
+unsafe extern "system" fn d_local_folder(_: *mut Obj, out: *mut *mut Obj) -> Hr { package_folder("LocalState", out) }
+unsafe extern "system" fn d_roaming_folder(_: *mut Obj, out: *mut *mut Obj) -> Hr { package_folder("RoamingState", out) }
+unsafe extern "system" fn d_temp_folder(_: *mut Obj, out: *mut *mut Obj) -> Hr { package_folder("TempState", out) }
+unsafe extern "system" fn d_local_cache(_: *mut Obj, out: *mut *mut Obj) -> Hr { package_folder("LocalCache", out) }
+
+unsafe extern "system" fn f_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+    let i = *iid;
+    const IID_AGILE: Guid = Guid(0x94ea2b94, 0xe9cc, 0x49e0, [0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90]);
+    if i == IID_IUNKNOWN || i == IID_IINSPECTABLE || i == IID_IACTIVATIONFACTORY || i == IID_AGILE { *out = &FACTORY as *const Obj as *mut Obj; return S_OK; }
+    if i == IID_STATICS { *out = &STATICS as *const Obj as *mut Obj; return S_OK; }
+    let _ = o;
+    trace_iid("ApplicationData factory", &i);
+    *out = std::ptr::null_mut();
+    E_NOINTERFACE
+}
+unsafe extern "system" fn f_activate(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = std::ptr::null_mut(); E_NOTIMPL }
+unsafe extern "system" fn s_current(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = &DATA as *const Obj as *mut Obj; S_OK }
+static FACTORY_VTBL: Vtbl<7> = Vtbl([
+    f_qi as *const (), addref as *const (), release_static as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    f_activate as *const (),
+]);
+static STATICS_VTBL: Vtbl<7> = Vtbl([
+    f_qi as *const (), addref as *const (), release_static as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    s_current as *const (),
+]);
+static FACTORY: Obj = Obj { vtbl: FACTORY_VTBL.0.as_ptr() };
+static STATICS: Obj = Obj { vtbl: STATICS_VTBL.0.as_ptr() };
+
+pub fn factory() -> *mut Obj { &FACTORY as *const Obj as *mut Obj }
+
+pub(crate) mod persist {
+    use crate::com::*;
+    use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
+
+    const IID_IMAP: Guid = Guid(0x1b0d3570, 0x0877, 0x5ec2, [0x8a, 0x2c, 0x3b, 0x95, 0x39, 0x50, 0x6a, 0xca]);
+    const IID_ITERABLE: Guid = Guid(0xfe2f3d47, 0x5d47, 0x5499, [0x83, 0x74, 0x43, 0x0c, 0x7c, 0xda, 0x02, 0x04]);
+    const IID_PROPERTY_VALUE: Guid = Guid(0x4bd682dd, 0x7554, 0x40e9, [0x9a, 0x9b, 0x82, 0x65, 0x4e, 0xde, 0x7e, 0x62]);
+    const IID_PV_STATICS: Guid = Guid(0x629bdbc8, 0xd932, 0x4ff4, [0x96, 0xb9, 0x8d, 0x96, 0xc5, 0xc1, 0xe8, 0x58]);
+
+    #[link(name = "runtimeobject")]
+    extern "system" { fn RoGetActivationFactory(class: *mut c_void, iid: *const Guid, out: *mut *mut Obj) -> Hr; }
+
+    static MAPS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+    static ORIG: OnceLock<[usize; 3]> = OnceLock::new();
+    thread_local! { static LOADING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+    fn file() -> Option<std::path::PathBuf> {
+        let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Packages").join("AppleInc.AppleMusicWin_nzyj5cx40ttqa").join("Settings");
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir.join("amshim-settings.txt"))
+    }
+
+    type Insert = unsafe extern "system" fn(*mut Obj, *mut c_void, *mut Obj, *mut u8) -> Hr;
+    unsafe extern "system" fn insert(m: *mut Obj, key: *mut c_void, v: *mut Obj, replaced: *mut u8) -> Hr {
+        let hr = std::mem::transmute::<usize, Insert>(ORIG.get().unwrap()[0])(m, key, v, replaced);
+        if hr >= 0 { changed(m); }
+        hr
+    }
+    unsafe extern "system" fn remove(m: *mut Obj, key: *mut c_void) -> Hr {
+        let hr = std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj, *mut c_void) -> Hr>(ORIG.get().unwrap()[1])(m, key);
+        if hr >= 0 { changed(m); }
+        hr
+    }
+    unsafe extern "system" fn clear(m: *mut Obj) -> Hr {
+        let hr = std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj) -> Hr>(ORIG.get().unwrap()[2])(m);
+        if hr >= 0 { changed(m); }
+        hr
+    }
+
+    pub fn saved_children(path: &str) -> Vec<String> {
+        let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else { return Vec::new() };
+        crate::settingsfile::child_names(&crate::settingsfile::parse(&text), path)
+    }
+
+    pub unsafe fn attach(path: &str, values: *mut Obj) {
+        let map = qi(values, &IID_IMAP);
+        if map.is_null() { return; }
+        release(map);
+        ORIG.get_or_init(|| {
+            let o = [slot::<usize>(map, 10), slot::<usize>(map, 11), slot::<usize>(map, 12)];
+            patch_vtbl(map, 10, insert as *const ());
+            patch_vtbl(map, 11, remove as *const ());
+            patch_vtbl(map, 12, clear as *const ());
+            o
+        });
+        MAPS.lock().unwrap().push((path.to_string(), map as usize));
+        let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else { return };
+        LOADING.with(|l| l.set(true));
