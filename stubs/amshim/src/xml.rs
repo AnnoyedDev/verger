@@ -154,3 +154,82 @@ static LIST_IIDS: [(Guid, usize); 3] = [(IID_LIST, 0), (IID_VV_NODE, 1), (IID_IT
 unsafe fn new_list(tree: Arc<Tree>, items: Vec<usize>) -> *mut Obj {
     make(T_XLIST, &[LIST_VT.0.as_ptr(), VV_VT.0.as_ptr(), IT_VT.0.as_ptr()], &LIST_IIDS, List { tree, items })
 }
+unsafe extern "system" fn l_len<const K: usize>(o: *mut Obj, out: *mut u32) -> Hr { *out = d::<List, K>(o).items.len() as u32; S_OK }
+unsafe extern "system" fn l_item(o: *mut Obj, i: u32, out: *mut *mut Obj) -> Hr { let l = d::<List, 0>(o); opt_node(&l.tree, l.items.get(i as usize).copied(), out) }
+unsafe extern "system" fn l_get_at(o: *mut Obj, i: u32, out: *mut *mut Obj) -> Hr {
+    let l = d::<List, 1>(o);
+    match l.items.get(i as usize) { Some(&n) => { *out = new_node(&l.tree, n); S_OK } None => { *out = std::ptr::null_mut(); E_BOUNDS } }
+}
+unsafe extern "system" fn l_index_of(o: *mut Obj, node: *mut Obj, at: *mut u32, found: *mut u8) -> Hr {
+    let l = d::<List, 1>(o);
+    let k = ours::<XNode>(node, T_XNODE).and_then(|x| l.items.iter().position(|&n| n == x.idx && Arc::ptr_eq(&x.tree.lock().unwrap(), &l.tree)));
+    *at = k.unwrap_or(0) as u32;
+    *found = k.is_some() as u8;
+    S_OK
+}
+unsafe fn many(tree: &Arc<Tree>, items: &[usize], start: usize, cap: u32, out: *mut *mut Obj) -> u32 {
+    let take = &items[start.min(items.len())..][..(cap as usize).min(items.len().saturating_sub(start))];
+    for (k, &n) in take.iter().enumerate() { *out.add(k) = new_node(tree, n); }
+    take.len() as u32
+}
+unsafe extern "system" fn l_many(o: *mut Obj, start: u32, cap: u32, out: *mut *mut Obj, n: *mut u32) -> Hr { let l = d::<List, 1>(o); *n = many(&l.tree, &l.items, start as usize, cap, out); S_OK }
+unsafe extern "system" fn l_first(o: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let l = d::<List, 2>(o);
+    *out = make(T_XITER, &[ITER_VT.0.as_ptr()], &ITER_IIDS, Iter { tree: l.tree.clone(), items: l.items.clone(), pos: AtomicU32::new(0) });
+    S_OK
+}
+static LIST_VT: Vtbl<8> = vt!(8, List, 0; l_len::<0>, l_item);
+static VV_VT: Vtbl<10> = vt!(10, List, 1; l_get_at, l_len::<1>, l_index_of, l_many);
+static IT_VT: Vtbl<7> = vt!(7, List, 2; l_first);
+
+struct Iter { tree: Arc<Tree>, items: Vec<usize>, pos: AtomicU32 }
+static ITER_IIDS: [(Guid, usize); 1] = [(IID_ITER_NODE, 0)];
+unsafe extern "system" fn i_current(o: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let it = d::<Iter, 0>(o);
+    match it.items.get(it.pos.load(Ordering::Relaxed) as usize) { Some(&n) => { *out = new_node(&it.tree, n); S_OK } None => { *out = std::ptr::null_mut(); E_BOUNDS } }
+}
+unsafe extern "system" fn i_has(o: *mut Obj, r: *mut u8) -> Hr { let it = d::<Iter, 0>(o); *r = ((it.pos.load(Ordering::Relaxed) as usize) < it.items.len()) as u8; S_OK }
+unsafe extern "system" fn i_next(o: *mut Obj, r: *mut u8) -> Hr {
+    let it = d::<Iter, 0>(o);
+    let p = (it.pos.load(Ordering::Relaxed) as usize + 1).min(it.items.len());
+    it.pos.store(p as u32, Ordering::Relaxed);
+    *r = (p < it.items.len()) as u8;
+    S_OK
+}
+unsafe extern "system" fn i_many(o: *mut Obj, cap: u32, out: *mut *mut Obj, n: *mut u32) -> Hr {
+    let it = d::<Iter, 0>(o);
+    let start = it.pos.load(Ordering::Relaxed) as usize;
+    *n = many(&it.tree, &it.items, start, cap, out);
+    it.pos.store((start + *n as usize) as u32, Ordering::Relaxed);
+    S_OK
+}
+static ITER_VT: Vtbl<10> = vt!(10, Iter, 0; i_current, i_has, i_next, i_many);
+
+struct Settings([AtomicU32; 5]);
+static SET_IIDS: [(Guid, usize); 1] = [(IID_SETTINGS, 0)];
+unsafe extern "system" fn set_get<const I: usize>(o: *mut Obj, out: *mut u32) -> Hr { *out = d::<Settings, 0>(o).0[I].load(Ordering::Relaxed); S_OK }
+unsafe extern "system" fn set_getb<const I: usize>(o: *mut Obj, out: *mut u8) -> Hr { *out = d::<Settings, 0>(o).0[I].load(Ordering::Relaxed) as u8; S_OK }
+unsafe extern "system" fn set_put<const I: usize>(o: *mut Obj, v: u32) -> Hr { d::<Settings, 0>(o).0[I].store(v, Ordering::Relaxed); S_OK }
+unsafe extern "system" fn set_putb<const I: usize>(o: *mut Obj, v: u8) -> Hr { d::<Settings, 0>(o).0[I].store(v as u32, Ordering::Relaxed); S_OK }
+static SET_VT: Vtbl<16> = vt!(16, Settings, 0; set_get::<0>, set_put::<0>, set_getb::<1>, set_putb::<1>, set_getb::<2>, set_putb::<2>, set_getb::<3>, set_putb::<3>, set_getb::<4>, set_putb::<4>);
+
+unsafe extern "system" fn act_doc(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = new_doc(Arc::new(Tree::empty())); S_OK }
+unsafe extern "system" fn act_settings(_: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let v = [256, 1, 0, 0, 0].map(AtomicU32::new);
+    *out = make(T_XSET, &[SET_VT.0.as_ptr()], &SET_IIDS, Settings(v));
+    S_OK
+}
+static DOC_F0: Vtbl<7> = fvt!(7, 0; act_doc);
+static SET_F0: Vtbl<7> = fvt!(7, 0; act_settings);
+
+pub unsafe fn factory(class: &str) -> *mut Obj {
+    static FAC_IIDS: [(Guid, usize); 1] = [(IID_IACTIVATIONFACTORY, 0)];
+    static DOC: OnceLock<usize> = OnceLock::new();
+    static SET: OnceLock<usize> = OnceLock::new();
+    match class {
+        "Windows.Data.Xml.Dom.XmlDocument" => static_factory(&DOC, &[DOC_F0.0.as_ptr()], &FAC_IIDS),
+        "Windows.Data.Xml.Dom.XmlLoadSettings" => static_factory(&SET, &[SET_F0.0.as_ptr()], &FAC_IIDS),
+        _ => std::ptr::null_mut(),
+    }
+}
+
