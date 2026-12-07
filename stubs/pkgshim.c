@@ -2,7 +2,7 @@
 #include <appmodel.h>
 
 #define FAMILY L"AppleInc.AppleMusicWin_nzyj5cx40ttqa"
-#define FULL L"AppleInc.AppleMusicWin_1.1540.23041.0_x64__nzyj5cx40ttqa"
+#define FULL L"AppleInc.AppleMusicWin_1.1792.39941.0_x64__nzyj5cx40ttqa"
 #define AUMID FAMILY L"!App"
 
 static WCHAR path[MAX_PATH];
@@ -42,7 +42,7 @@ static UINT32 fill_id(PACKAGE_ID *id, BYTE *strs, BOOL write)
     }
     if (write) {
         id->reserved = 0; id->processorArchitecture = PROCESSOR_ARCHITECTURE_AMD64;
-        id->version.Major = 1; id->version.Minor = 1540; id->version.Build = 23041; id->version.Revision = 0;
+        id->version.Major = 1; id->version.Minor = 1792; id->version.Build = 39941; id->version.Revision = 0;
     }
     return used;
 }

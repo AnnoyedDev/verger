@@ -46,6 +46,27 @@ unsafe extern "system" fn du_put_thumb(_: *mut Obj, v: *mut Obj) -> Hr {
     S_OK
 }
 unsafe extern "system" fn du_ok(_: *mut Obj) -> Hr { S_OK }
+const IID_MUSIC2: Guid = Guid(0x00368462, 0x97d3, 0x44b9, [0xb0, 0x0f, 0x00, 0x8a, 0xfc, 0xef, 0xaf, 0x18]);
+static MUSIC: std::sync::Mutex<[String; 4]> = std::sync::Mutex::new([String::new(), String::new(), String::new(), String::new()]);
+static TRACK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+unsafe extern "system" fn mp_get_track(_: *mut Obj, v: *mut u32) -> Hr { *v = TRACK.load(Ordering::Relaxed); S_OK }
+unsafe extern "system" fn du_clear(_: *mut Obj) -> Hr {
+    *MUSIC.lock().unwrap() = Default::default();
+    TRACK.store(0, Ordering::Relaxed);
+    TRACK_COUNT.store(0, Ordering::Relaxed);
+    S_OK
+}
+unsafe extern "system" fn mp_put_track(_: *mut Obj, v: u32) -> Hr { TRACK.store(v, Ordering::Relaxed); S_OK }
+const IID_MUSIC3: Guid = Guid(0x4db51ac1, 0x0681, 0x4e8c, [0x94, 0x01, 0xb8, 0x15, 0x9d, 0x9e, 0xef, 0xc7]);
+static TRACK_COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+unsafe extern "system" fn mp_get_count(_: *mut Obj, v: *mut u32) -> Hr { *v = TRACK_COUNT.load(Ordering::Relaxed); S_OK }
+unsafe extern "system" fn mp_put_count(_: *mut Obj, v: u32) -> Hr { TRACK_COUNT.store(v, Ordering::Relaxed); S_OK }
+static MUSIC3_VTBL: Vtbl<8> = Vtbl([
+    t_qi::<0> as *const (), t_addref::<0> as *const (), t_release::<0> as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    mp_get_count as *const (), mp_put_count as *const (),
+]);
+unsafe extern "system" fn mp_get<const I: usize>(_: *mut Obj, v: *mut *mut c_void) -> Hr { *v = std::mem::ManuallyDrop::new(HString::new(&MUSIC.lock().unwrap()[I])).0; S_OK }
+unsafe extern "system" fn mp_put<const I: usize>(_: *mut Obj, v: *mut c_void) -> Hr { MUSIC.lock().unwrap()[I] = hstring_to_string(v); S_OK }
 
 static ORIG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
@@ -62,8 +83,23 @@ unsafe extern "system" fn get_for_window(o: *mut Obj, hwnd: *mut c_void, iid: *c
             let mut du = std::ptr::null_mut();
             if !c.is_null() && slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(c, 8)(c, &mut du) >= 0 && !du.is_null() {
                 for (i, f) in [(6, du_get_type as *const ()), (7, du_put_type as *const ()), (8, du_get_id as *const ()), (9, du_put_id as *const ()),
-                    (10, du_get_thumb as *const ()), (11, du_put_thumb as *const ()), (16, du_ok as *const ()), (17, du_ok as *const ())] {
+                    (10, du_get_thumb as *const ()), (11, du_put_thumb as *const ()), (16, du_clear as *const ()), (17, du_ok as *const ())] {
                     patch_vtbl(du, i, f);
+                }
+                let mut mp = std::ptr::null_mut();
+                if slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(du, 12)(du, &mut mp) >= 0 && !mp.is_null() {
+                    for (i, f) in [(6, mp_get::<0> as *const ()), (7, mp_put::<0> as *const ()), (8, mp_get::<1> as *const ()), (9, mp_put::<1> as *const ()),
+                        (10, mp_get::<2> as *const ()), (11, mp_put::<2> as *const ())] {
+                        patch_vtbl(mp, i, f);
+                    }
+                    let m3 = qi(mp, &IID_MUSIC3);
+                    if m3.is_null() { crate::extend::add_interface(mp, &[IID_MUSIC2], IID_MUSIC3, &MUSIC3_VTBL.0); } else { release(m3); }
+                    let m2 = qi(mp, &IID_MUSIC2);
+                    if !m2.is_null() {
+                        for (i, f) in [(6, mp_get::<3> as *const ()), (7, mp_put::<3> as *const ()), (8, mp_get_track as *const ()), (9, mp_put_track as *const ())] { patch_vtbl(m2, i, f); }
+                        release(m2);
+                    }
+                    release(mp);
                 }
                 release(du);
             }

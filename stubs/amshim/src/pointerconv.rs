@@ -54,10 +54,10 @@ mod tests {
     }
     #[test]
     fn call_site() {
-        let rel = (0xa86b0i64 - (0x8738bb + 5)) as i32;
+        let rel = (0xd1990i64 - (0x89736b + 5)) as i32;
         let mut c = vec![0xe8]; c.extend(rel.to_le_bytes());
-        assert!(is_call_to(&c, 0x8738bb, 0xa86b0));
-        assert!(!is_call_to(&c, 0x8738bc, 0xa86b0));
-        assert!(!is_call_to(&[0x31, 0xc0, 0x0f, 0x1f, 0x00], 0x8738bb, 0xa86b0));
+        assert!(is_call_to(&c, 0x89736b, 0xd1990));
+        assert!(!is_call_to(&c, 0x89736c, 0xd1990));
+        assert!(!is_call_to(&[0x31, 0xc0, 0x0f, 0x1f, 0x00], 0x89736b, 0xd1990));
     }
 }

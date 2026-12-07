@@ -1,5 +1,14 @@
-pub fn type_present(ty: &str, registered: impl Fn(&str) -> bool) -> bool {
-    ty.starts_with("Microsoft.") || ty.starts_with("AMP.") || (ty.starts_with("Windows.") && registered(ty))
+pub fn type_present(ty: &str, registered: impl Fn(&str) -> bool, winmd: impl Fn(&str) -> Option<Vec<u8>>) -> bool {
+    ty.starts_with("Microsoft.") || (ty.starts_with("AMP.") && in_winmd(ty, winmd)) || (ty.starts_with("Windows.") && registered(ty))
+}
+
+fn in_winmd(ty: &str, winmd: impl Fn(&str) -> Option<Vec<u8>>) -> bool {
+    let Some((mut ns, name)) = ty.rsplit_once('.') else { return false };
+    let needle = [&[0u8][..], name.as_bytes(), &[0]].concat();
+    loop {
+        if let Some(b) = winmd(ns) { return b.windows(needle.len()).any(|w| w == needle); }
+        match ns.rsplit_once('.') { Some((p, _)) => ns = p, None => return true }
+    }
 }
 
 #[cfg(windows)]
@@ -27,7 +36,13 @@ mod imp {
 
     unsafe fn answer(what: &str, ty: *mut c_void, out: *mut u8) -> Hr {
         let name = hstring_to_string(ty);
-        let yes = super::type_present(&name, registered);
+        static SEEN: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+        let cached = SEEN.lock().unwrap().iter().find(|e| e.0 == name).map(|e| e.1);
+        let yes = cached.unwrap_or_else(|| {
+            let y = super::type_present(&name, registered, |ns| std::fs::read(std::env::current_exe().ok()?.with_file_name(format!("{ns}.winmd"))).ok());
+            SEEN.lock().unwrap().push((name.clone(), y));
+            y
+        });
         if std::env::var_os("AMSHIM_TRACE").is_some() {
             OutputDebugStringA(format!("AMSHIM ApiInformation.{what}({name}) = {yes}\n\0").as_ptr());
         }
@@ -67,9 +82,13 @@ mod tests {
     #[test]
     fn presence() {
         let reg = |t: &str| t == "Windows.UI.ViewManagement.UISettings";
-        assert!(super::type_present("Microsoft.UI.Xaml.Controls.InfoBar", reg));
-        assert!(super::type_present("Windows.UI.ViewManagement.UISettings", reg));
-        assert!(!super::type_present("Windows.UI.Shell.TaskbarManager", reg));
-        assert!(!super::type_present("Contoso.Thing", reg));
+        let md = |ns: &str| (ns == "AMP.UI.Controls").then(|| b"\0AMP.UI.Controls\0Navigator\0CDPTemplate\0".to_vec());
+        assert!(super::type_present("Microsoft.UI.Xaml.Controls.InfoBar", reg, md));
+        assert!(super::type_present("Windows.UI.ViewManagement.UISettings", reg, md));
+        assert!(!super::type_present("Windows.UI.Shell.TaskbarManager", reg, md));
+        assert!(!super::type_present("Contoso.Thing", reg, md));
+        assert!(super::type_present("AMP.UI.Controls.Navigator", reg, md));
+        assert!(!super::type_present("AMP.UI.Controls.CDP", reg, md));
+        assert!(super::type_present("AMP.Other.Thing", reg, md));
     }
 }

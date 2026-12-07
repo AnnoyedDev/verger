@@ -1,4 +1,4 @@
-AppleMusic.msixbundle
+*.msixbundle
 *.zip
 bundle/
 app/

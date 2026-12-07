@@ -24,7 +24,7 @@ Il manque encore l'écran « accepter les conditions » du premier lancement (le
 
 ### 1. Récupérer l'app
 
-Il vous faut le paquet Microsoft Store d'Apple Music en version **1.1540.23041.0** (identifiant produit `9PFHDD62MXS1`). Sous Windows, le Store le télécharge pour vous. Depuis Linux, un site comme store.rg-adguard.net donne, à partir de cet identifiant, les liens directs vers les serveurs de Microsoft. Prenez le fichier dont le nom ressemble à `AppleInc.AppleMusicWin_1.1540.23041.0_neutral_~_nzyj5cx40ttqa.msixbundle`.
+Il vous faut le paquet Microsoft Store d'Apple Music en version **1.1792.39941.0** (identifiant produit `9PFHDD62MXS1`). Sous Windows, le Store le télécharge pour vous. Depuis Linux, un site comme store.rg-adguard.net donne, à partir de cet identifiant, les liens directs vers les serveurs de Microsoft. Prenez le fichier dont le nom ressemble à `AppleInc.AppleMusicWin_1.1792.39941.0_neutral_~_nzyj5cx40ttqa.msixbundle`.
 
 Une autre version démarrera, mais sans les patchs en mémoire : la molette et la fermeture pendant la lecture risquent alors de ne plus marcher.
 
@@ -33,7 +33,7 @@ Une autre version démarrera, mais sans les patchs en mémoire : la molette et l
 ```sh
 git clone https://github.com/AnnoyedDev/verger
 cd verger
-./setup.sh ~/Téléchargements/AppleInc.AppleMusicWin_1.1540.23041.0_neutral_~_nzyj5cx40ttqa.msixbundle
+./setup.sh ~/Téléchargements/AppleInc.AppleMusicWin_1.1792.39941.0_neutral_~_nzyj5cx40ttqa.msixbundle
 ```
 
 Le script fait tout d'un coup, et on peut le relancer sans risque, il saute ce qui est déjà fait. Dans l'ordre, il :
@@ -90,7 +90,7 @@ Les lignes du genre `err:combase:RoGetActivationFactory Failed to find library` 
 
 ## Comment ça marche
 
-L'app a besoin de morceaux de WinRT, WinUI 3 et DirectComposition que Wine n'a pas. C'est le rôle de `stubs/amshim`, écrit en Rust. À côté, `stubs/pkgshim.c` corrige les imports que Wine gère mal (la liste est dans `stubs/missing.h`), et `stubs/gen.py` génère des classes WinRT vides pour celles que l'app ouvre sans s'en servir. Les patchs en mémoire visent les DLL de la version 1.1540.23041.0 et vérifient les octets avant d'écrire.
+L'app a besoin de morceaux de WinRT, WinUI 3 et DirectComposition que Wine n'a pas. C'est le rôle de `stubs/amshim`, écrit en Rust. À côté, `stubs/pkgshim.c` corrige les imports que Wine gère mal (la liste est dans `stubs/missing.h`), et `stubs/gen.py` génère des classes WinRT vides pour celles que l'app ouvre sans s'en servir. Les patchs en mémoire visent les DLL de la version 1.1792.39941.0 et vérifient les octets avant d'écrire.
 
 Côté développement, `stubs/build.sh` recompile et réinstalle les shims, `cd stubs/amshim && cargo test --lib --target x86_64-unknown-linux-gnu` lance les tests, et `AMSHIM_TRACE=1` active les traces détaillées.
 

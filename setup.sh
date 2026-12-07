@@ -3,7 +3,7 @@ set -euo pipefail
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$D"
 
-APP_VERSION=1.1540.23041.0
+APP_VERSION=1.1792.39941.0
 PKG=AppleInc.AppleMusicWin_nzyj5cx40ttqa
 WINE_URL=https://github.com/Kron4ek/Wine-Builds/releases/download/11.18/wine-11.18-staging-tkg-amd64-wow64.tar.xz
 WINE_SHA=a903e2c6f555ee897e764b3525f1163c8ca129fd257933ea570d4070bf47e1c3
@@ -125,14 +125,18 @@ fi
 wine/bin/wine --version
 
 say "Apple Music app"
-if [ ! -f app/AppxManifest.xml ]; then
-  BUNDLE=${BUNDLE:-$D/AppleMusic.msixbundle}
-  [ -f "$BUNDLE" ] || die "AppleMusic.msixbundle not found: pass its path, see the README"
+identver() { grep -o '<Identity [^>]*' | head -1 | grep -o ' Version="[^"]*"' | cut -d'"' -f2; }
+appver() { identver 2>/dev/null < app/AppxManifest.xml; }
+[ -n "$BUNDLE" ] || [ -f app/AppxManifest.xml ] || BUNDLE=$D/AppleMusic.msixbundle
+if [ -n "$BUNDLE" ]; then
+  [ -f "$BUNDLE" ] || die "$BUNDLE not found: pass the path of your AppleMusic.msixbundle, see the README"
+fi
+if [ -n "$BUNDLE" ] && [ "$(appver)" != "$(unzip -p "$BUNDLE" AppxMetadata/AppxBundleManifest.xml | identver)" ]; then
   rm -rf bundle app
   unzip -q "$BUNDLE" -d bundle
   unzip -q bundle/MusicPackage_*_x64.msix -d app
 fi
-v=$(grep -o '<Identity [^>]*' app/AppxManifest.xml | grep -o ' Version="[^"]*"' | cut -d'"' -f2)
+v=$(appver)
 echo "version $v"
 [ "$v" = "$APP_VERSION" ] || warn "this project targets $APP_VERSION; with $v the in-memory patches are skipped and things may break"
 

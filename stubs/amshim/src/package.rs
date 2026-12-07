@@ -48,12 +48,12 @@ unsafe extern "system" fn id_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Ob
     E_NOINTERFACE
 }
 unsafe extern "system" fn id_name(_: *mut Obj, out: *mut *mut c_void) -> Hr { give(out, "AppleInc.AppleMusicWin") }
-unsafe extern "system" fn id_version(_: *mut Obj, v: *mut [u16; 4]) -> Hr { *v = [1, 1540, 23041, 0]; S_OK }
+unsafe extern "system" fn id_version(_: *mut Obj, v: *mut [u16; 4]) -> Hr { *v = [1, 1792, 39941, 0]; S_OK }
 unsafe extern "system" fn id_arch(_: *mut Obj, a: *mut i32) -> Hr { *a = 9; S_OK }
 unsafe extern "system" fn id_resource(_: *mut Obj, out: *mut *mut c_void) -> Hr { give(out, "") }
 unsafe extern "system" fn id_publisher(_: *mut Obj, out: *mut *mut c_void) -> Hr { give(out, "CN=5BD5593D-A41B-4F89-884E-B4F3E0FBAA75") }
 unsafe extern "system" fn id_publisher_id(_: *mut Obj, out: *mut *mut c_void) -> Hr { give(out, "nzyj5cx40ttqa") }
-unsafe extern "system" fn id_full(_: *mut Obj, out: *mut *mut c_void) -> Hr { give(out, "AppleInc.AppleMusicWin_1.1540.23041.0_x64__nzyj5cx40ttqa") }
+unsafe extern "system" fn id_full(_: *mut Obj, out: *mut *mut c_void) -> Hr { give(out, "AppleInc.AppleMusicWin_1.1792.39941.0_x64__nzyj5cx40ttqa") }
 unsafe extern "system" fn id_family(_: *mut Obj, out: *mut *mut c_void) -> Hr { give(out, "AppleInc.AppleMusicWin_nzyj5cx40ttqa") }
 static ID_VTBL: Vtbl<14> = Vtbl([
     id_qi as *const (), addref as *const (), release_static as *const (), getiids as *const (), getname as *const (), gettrust as *const (),

@@ -28,6 +28,7 @@ extern "system" {
     fn ClientToScreen(h: *mut c_void, p: *mut [i32; 2]) -> i32;
     fn GetClassNameW(h: *mut c_void, b: *mut u16, n: i32) -> i32;
     fn GetWindowRect(h: *mut c_void, r: *mut [i32; 4]) -> i32;
+    fn IsWindow(h: *mut c_void) -> i32;
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -57,31 +58,34 @@ pub unsafe fn new_sink(mit_window: usize) -> *mut c_void {
     hook_attach();
     std::ptr::null_mut()
 }
-unsafe extern "system" fn sink_attached(hwnd: usize, sink: usize, _ctx: *const c_void) {
+static SITES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+pub fn site_created(hwnd: usize) { SITES.lock().unwrap().push(hwnd); }
+unsafe extern "system" fn sink_attached(luid: usize, sink: usize, _ctx: *const c_void) {
     let mut s = SINKS.lock().unwrap();
-    if let Some(e) = s.iter_mut().rev().find(|e| e.2 == 0) { e.2 = hwnd; }
-    let (mut c, h) = ([0u16; 64], hwnd as *mut c_void);
+    let site = SITES.lock().unwrap().iter().copied().find(|h| !s.iter().any(|e| e.2 == *h) && IsWindow(*h as *mut c_void) != 0).unwrap_or(0);
+    if let Some(e) = s.iter_mut().rev().find(|e| e.2 == 0) { e.2 = site; }
+    let (mut c, h) = ([0u16; 64], site as *mut c_void);
     let n = GetClassNameW(h, c.as_mut_ptr(), 64).max(0) as usize;
-    crate::diag::trace(&format!("input sink attached to hwnd {hwnd:#x} [{} parent {:?}], sinks {:x?}", String::from_utf16_lossy(&c[..n]), GetParent(h), *s));
+    crate::diag::trace(&format!("input sink {luid:#x}/{sink:#x} attached to hwnd {site:#x} [{} parent {:?}], sinks {:x?}", String::from_utf16_lossy(&c[..n]), GetParent(h), *s));
 }
 unsafe fn hook_attach() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let n: Vec<u16> = "Microsoft.InputStateManager.dll\0".encode_utf16().collect();
         let m = GetModuleHandleW(n.as_ptr()) as *mut u8;
-        if !m.is_null() { crate::diag::jump(m.add(0x11ce0), sink_attached as *const ()); }
+        if !m.is_null() { crate::diag::jump(m.add(0x12420), sink_attached as *const ()); }
         patch_xaml_wheel();
     });
 }
 unsafe fn patch_xaml_wheel() {
-    const SITE: usize = 0x8738bb;
+    const SITE: usize = 0x89736b;
     let n: Vec<u16> = "Microsoft.UI.Xaml.dll\0".encode_utf16().collect();
     let m = GetModuleHandleW(n.as_ptr()) as *mut u8;
     if m.is_null() { return; }
     const NEW: [u8; 5] = [0x31, 0xc0, 0x0f, 0x1f, 0x00];
     let cur = std::slice::from_raw_parts(m.add(SITE), 5);
     if cur == NEW { return; }
-    if !crate::pointerconv::is_call_to(cur, SITE, 0xa86b0) {
+    if !crate::pointerconv::is_call_to(cur, SITE, 0xd1990) {
         crate::diag::trace("wheel: unknown Microsoft.UI.Xaml.dll build, ScrollViewer wheel left to DirectManipulation");
         return;
     }

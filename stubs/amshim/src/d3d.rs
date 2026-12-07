@@ -402,8 +402,8 @@ extern "system" {
 }
 
 unsafe fn patch_dwmcore_last_release() {
-    const SITE: usize = 0x791cb;
-    const OLD: [u8; 9] = [0xe8, 0x40, 0x1e, 0x13, 0x00, 0x85, 0xc0, 0x75, 0x06];
+    const SITE: usize = 0x760cb;
+    const OLD: [u8; 9] = [0xe8, 0x40, 0x5f, 0x13, 0x00, 0x85, 0xc0, 0x75, 0x06];
     let n: Vec<u16> = "dwmcorei.dll\0".encode_utf16().collect();
     let m = GetModuleHandleW(n.as_ptr()) as *mut u8;
     if m.is_null() { return; }

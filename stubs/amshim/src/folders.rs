@@ -39,6 +39,7 @@ pub unsafe extern "system" fn create_window_ex_w(ex: u32, class: *const u16, nam
         }
         SetWindowLongW(h, -16, GetWindowLongW(h, -16) & !0x00C0_0000);
         SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, 0x37);
+        crate::pointer::site_created(h as usize);
     }
     h
 }

@@ -239,6 +239,14 @@ unsafe fn hook_failfast() {
     let name: Vec<u16> = "combase.dll\0".encode_utf16().collect();
     let f = GetProcAddress(LoadLibraryW(name.as_ptr()), b"RoFailFastWithErrorContextInternal2\0".as_ptr()) as *mut u8;
     if !f.is_null() { jump(f, failfast_logger as *const ()); }
+    let f = GetProcAddress(LoadLibraryW(name.as_ptr()), b"RoOriginateErrorW\0".as_ptr()) as *mut u8;
+    if !f.is_null() { jump(f, originate_error as *const ()); }
+}
+unsafe extern "system" fn originate_error(hr: i32, len: u32, msg: *const u16) -> i32 {
+    let n = if msg.is_null() { 0 } else if len == 0 { (0..).take_while(|&i| *msg.add(i) != 0).count() } else { len as usize };
+    let text = if msg.is_null() { String::new() } else { String::from_utf16_lossy(std::slice::from_raw_parts(msg, n)) };
+    trace(&format!("RoOriginateError {hr:#x}: {text}"));
+    1
 }
 
 unsafe extern "system" fn render_failure(hr: i32) {
@@ -262,8 +270,8 @@ pub fn hook_dwmcore() {
     unsafe {
         let m = LoadLibraryW(name.as_ptr()) as *mut u8;
         if !m.is_null() {
-            jump(m.add(0x1c4c8), render_failure as *const ());
-            jump(m.add(0x13edcc), check_hr as *const ());
+            jump(m.add(0x1b1fc), render_failure as *const ());
+            jump(m.add(0x13f67c), check_hr as *const ());
         }
     }
 }

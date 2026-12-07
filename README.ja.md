@@ -24,7 +24,7 @@ Windows 版 Apple Music を、Wine を使って Linux で。
 
 ### 1. アプリを入手する
 
-必要なのは Microsoft Store 版 Apple Music のパッケージ、バージョン **1.1540.23041.0**（製品 ID `9PFHDD62MXS1`）です。Windows なら Store がダウンロードしてくれます。Linux からは、store.rg-adguard.net などのサイトに製品 ID を入れると、Microsoft のサーバーへの直接リンクが表示されます。`AppleInc.AppleMusicWin_1.1540.23041.0_neutral_~_nzyj5cx40ttqa.msixbundle` のような名前のファイルを選んでください。
+必要なのは Microsoft Store 版 Apple Music のパッケージ、バージョン **1.1792.39941.0**（製品 ID `9PFHDD62MXS1`）です。Windows なら Store がダウンロードしてくれます。Linux からは、store.rg-adguard.net などのサイトに製品 ID を入れると、Microsoft のサーバーへの直接リンクが表示されます。`AppleInc.AppleMusicWin_1.1792.39941.0_neutral_~_nzyj5cx40ttqa.msixbundle` のような名前のファイルを選んでください。
 
 ほかのバージョンでも起動はしますが、メモリ上のパッチが適用されないため、マウスホイールや再生中の終了がうまく動かない可能性があります。
 
@@ -33,7 +33,7 @@ Windows 版 Apple Music を、Wine を使って Linux で。
 ```sh
 git clone https://github.com/AnnoyedDev/verger
 cd verger
-./setup.sh ~/ダウンロード/AppleInc.AppleMusicWin_1.1540.23041.0_neutral_~_nzyj5cx40ttqa.msixbundle
+./setup.sh ~/ダウンロード/AppleInc.AppleMusicWin_1.1792.39941.0_neutral_~_nzyj5cx40ttqa.msixbundle
 ```
 
 スクリプトはすべてを一度に行います。終わった手順は飛ばすので、何度実行しても大丈夫です。中身は次のとおりです。
@@ -90,7 +90,7 @@ fonts.packages = with pkgs; [ noto-fonts noto-fonts-cjk-sans ];
 
 ## 仕組み
 
-アプリが必要とする WinRT・WinUI 3・DirectComposition の一部が Wine にはありません。その穴を Rust 製の `stubs/amshim` が埋めます。Wine で正しく動かないインポートは `stubs/pkgshim.c` が差し替え（一覧は `stubs/missing.h`）、アプリが開くだけで使わない WinRT クラスは `stubs/gen.py` が空の実装として生成します。メモリ上のパッチはバージョン 1.1540.23041.0 の DLL 専用で、書き込む前にバイト列を確かめます。
+アプリが必要とする WinRT・WinUI 3・DirectComposition の一部が Wine にはありません。その穴を Rust 製の `stubs/amshim` が埋めます。Wine で正しく動かないインポートは `stubs/pkgshim.c` が差し替え（一覧は `stubs/missing.h`）、アプリが開くだけで使わない WinRT クラスは `stubs/gen.py` が空の実装として生成します。メモリ上のパッチはバージョン 1.1792.39941.0 の DLL 専用で、書き込む前にバイト列を確かめます。
 
 開発者向け：`stubs/build.sh` でシムを再ビルド・再インストール、`cd stubs/amshim && cargo test --lib --target x86_64-unknown-linux-gnu` でテスト、`AMSHIM_TRACE=1` で詳しいトレースを出せます。
 
