@@ -16,9 +16,9 @@ Apple Music for Windows, running on Linux through Wine.
 
 ## Status
 
-Working: sign-in, library, private playlists, search, radio, playback (HTTP and HLS) including lossless ALAC, lyrics, queue, volume, settings, window resizing, mouse wheel, non-Latin titles.
+Working: sign-in, library, private playlists, search, radio, playback (HTTP and HLS) including lossless ALAC, lyrics, queue, right-click menus, double-click to play, artist and album links, carousel arrows, volume, settings, window resizing, mouse wheel, non-Latin titles.
 
-Not yet: the first-run "accept the terms" screen (setup records your acceptance instead), right-click menus, double-click to play, seeking from the progress bar, the mini player, media keys, animated covers, hover colors on the window buttons, smooth scrolling.
+Not yet: the first-run "accept the terms" screen (setup records your acceptance instead), seeking from the progress bar, the mini player, media keys, animated covers, hover colors on the window buttons, smooth scrolling.
 
 ## Install
 

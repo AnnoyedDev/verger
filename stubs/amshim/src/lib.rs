@@ -58,6 +58,7 @@ pub mod datawriter;
 pub mod xmltree;
 pub mod settingsfile;
 pub mod pointerconv;
+pub mod ninput;
 pub mod codec;
 pub mod httpcore;
 #[cfg(windows)]

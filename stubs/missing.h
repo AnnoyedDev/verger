@@ -211,12 +211,16 @@ static struct { const char *name; void *fn; } fixes[] = {
     {"RaiseFailFastException", NULL},
     {"CreateWindowExW", NULL},
     {"OpenThemeData", NULL},
-    {"AddPointerInteractionContext", my_zero}, {"RemovePointerInteractionContext", my_zero}, {"ProcessPointerFramesInteractionContext", my_zero},
+    {"AddPointerInteractionContext", my_zero}, {"RemovePointerInteractionContext", my_zero}, {"ProcessPointerFramesInteractionContext", NULL},
     {"ResetInteractionContext", my_zero}, {"StopInteractionContext", my_zero}, {"SetPivotInteractionContext", my_zero},
     {"SetMouseWheelParameterInteractionContext", my_zero}, {"SetInertiaParameterInteractionContext", my_zero},
     {"SetCrossSlideParametersInteractionContext", my_zero}, {"GetMouseWheelParameterInteractionContext", my_ic_get_float},
     {"GetInertiaParameterInteractionContext", my_ic_get_float}, {"GetCrossSlideParameterInteractionContext", my_ic_get_float},
     {"OutputPredictionInteractionContext", my_enotimpl},
+    {"CreateInteractionContext", NULL}, {"DestroyInteractionContext", NULL}, {"RegisterOutputCallbackInteractionContext", NULL},
+    {"SetInteractionConfigurationInteractionContext", NULL}, {"GetInteractionConfigurationInteractionContext", NULL},
+    {"SetPropertyInteractionContext", NULL}, {"GetPropertyInteractionContext", NULL}, {"GetStateInteractionContext", NULL},
+    {"BufferPointerPacketsInteractionContext", NULL}, {"ProcessBufferedPacketsInteractionContext", NULL},
     {"CoCreateInstance", NULL}, {"RoGetAgileReference", NULL},
 };
 

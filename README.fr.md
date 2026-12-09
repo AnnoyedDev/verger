@@ -16,9 +16,9 @@ Faire tourner l'app Windows d'Apple Music sous Linux, avec Wine.
 
 ## Où en est le projet
 
-On peut se connecter, parcourir sa bibliothèque et ses playlists privées, chercher, écouter la radio et les morceaux, y compris en lossless (ALAC). Les paroles, la file d'attente, le volume, les réglages, le redimensionnement et la molette marchent aussi, tout comme les titres en écritures non latines.
+On peut se connecter, parcourir sa bibliothèque et ses playlists privées, chercher, écouter la radio et les morceaux, y compris en lossless (ALAC). Les paroles, la file d'attente, les menus du clic droit, le double-clic pour lancer un morceau, les liens vers les artistes et les albums, les flèches des carrousels, le volume, les réglages, le redimensionnement et la molette marchent aussi, tout comme les titres en écritures non latines.
 
-Il manque encore l'écran « accepter les conditions » du premier lancement (le script enregistre votre accord à sa place), les menus du clic droit, le double-clic pour lancer un morceau, le déplacement dans la barre de progression, le mini-lecteur, les touches multimédia, les pochettes animées, la couleur de survol des boutons de fenêtre et le défilement fluide.
+Il manque encore l'écran « accepter les conditions » du premier lancement (le script enregistre votre accord à sa place), le déplacement dans la barre de progression, le mini-lecteur, les touches multimédia, les pochettes animées, la couleur de survol des boutons de fenêtre et le défilement fluide.
 
 ## Installation
 

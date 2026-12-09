@@ -5,9 +5,9 @@ use std::sync::Mutex;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct PointerInfo {
-    ty: u32, id: u32, frame: u32, flags: u32, device: usize, hwnd: usize,
-    px: [i32; 2], himetric: [i32; 2], px_raw: [i32; 2], himetric_raw: [i32; 2],
-    time: u32, history: u32, input_data: i32, keys: u32, perf: u64, change: u32,
+    pub ty: u32, id: u32, frame: u32, pub flags: u32, device: usize, hwnd: usize,
+    pub px: [i32; 2], pub himetric: [i32; 2], px_raw: [i32; 2], himetric_raw: [i32; 2],
+    pub time: u32, history: u32, input_data: i32, keys: u32, perf: u64, change: u32,
 }
 const _: () = assert!(std::mem::size_of::<PointerInfo>() == 96);
 
@@ -82,6 +82,7 @@ unsafe fn patch_xaml_wheel() {
     let n: Vec<u16> = "Microsoft.UI.Xaml.dll\0".encode_utf16().collect();
     let m = GetModuleHandleW(n.as_ptr()) as *mut u8;
     if m.is_null() { return; }
+    patch_xaml_change_view(m);
     const NEW: [u8; 5] = [0x31, 0xc0, 0x0f, 0x1f, 0x00];
     let cur = std::slice::from_raw_parts(m.add(SITE), 5);
     if cur == NEW { return; }
@@ -90,6 +91,12 @@ unsafe fn patch_xaml_wheel() {
         return;
     }
     crate::diag::patch(m.add(SITE), &NEW);
+}
+unsafe fn patch_xaml_change_view(m: *mut u8) {
+    const SITE: usize = 0x523e12;
+    let cur = std::slice::from_raw_parts(m.add(SITE), 5);
+    if cur == [0xc6, 0x44, 0x24, 0x48, 0x00] { crate::diag::patch(m.add(SITE + 4), &[1]); }
+    else if cur != [0xc6, 0x44, 0x24, 0x48, 0x01] { crate::diag::trace("change view: unknown Microsoft.UI.Xaml.dll build, animated ChangeView left to DirectManipulation"); }
 }
 fn delegate_of(hwnd: usize) -> Option<(usize, u32, usize, usize)> {
     let sinks = SINKS.lock().unwrap().clone();
