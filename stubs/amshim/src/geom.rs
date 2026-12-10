@@ -176,6 +176,11 @@ pub fn until_next_tick(now: i64, freq: i64, hz: i64) -> u32 {
     ((left * 1000 + freq - 1) / freq).max(1) as u32
 }
 
+pub fn ease_out(from: f64, to: f64, elapsed_ms: u32, total_ms: u32) -> f64 {
+    let t = (elapsed_ms as f64 / total_ms as f64).min(1.0);
+    from + (to - from) * (1.0 - (1.0 - t).powi(3))
+}
+
 pub fn ellipse_bounds(e: [f32; 4], m: Option<&[f32; 6]>) -> Rect {
     let m = m.copied().unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
     let (cx, cy) = (e[0] * m[0] + e[1] * m[2] + m[4], e[0] * m[1] + e[1] * m[3] + m[5]);
@@ -223,6 +228,15 @@ mod tests {
         assert_eq!(until_next_tick(0, 1_000_000, 60), 17);
         assert_eq!(until_next_tick(16_000, 1_000_000, 60), 1);
         assert_eq!(until_next_tick(5, 0, 60), 0);
+    }
+
+    #[test]
+    fn easing() {
+        use super::ease_out;
+        assert_eq!(ease_out(10.0, 110.0, 0, 200), 10.0);
+        assert_eq!(ease_out(10.0, 110.0, 100, 200), 97.5);
+        assert_eq!(ease_out(10.0, 110.0, 200, 200), 110.0);
+        assert_eq!(ease_out(10.0, 110.0, 900, 200), 110.0);
     }
 
     #[test]

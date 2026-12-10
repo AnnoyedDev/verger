@@ -306,6 +306,7 @@ static void CALLBACK on_dll(ULONG reason, const void *data, void *ctx)
 
 static const struct { const char *dll, *name; } procfixes[] = {
     {"coremessaging.dll", "GetDispatcherQueueForCurrentThread"},
+    {"coremessaging.dll", "CreateDispatcherQueueController"},
     {"win32u.dll", "NtCreateCompositionInputSink"},
     {"win32u.dll", "NtCloseCompositionInputSink"},
     {"user32.dll", "EnableMouseInPointerForThread"},

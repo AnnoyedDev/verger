@@ -73,7 +73,7 @@ install_deps() {
   case " ${ID:-} ${ID_LIKE:-} " in
     *" arch "*)
       say "Packages (pacman)"
-      sudo pacman -S --needed rustup mingw-w64-gcc python-fonttools unzip 7zip cabextract curl xz git \
+      sudo pacman -S --needed rustup mingw-w64-gcc python-fonttools python-gobject unzip 7zip cabextract curl xz git \
         libpulse ffmpeg flac noto-fonts noto-fonts-cjk \
         freetype2 fontconfig gnutls vulkan-icd-loader wayland libxkbcommon alsa-lib mesa libunwind
       ;;
@@ -82,7 +82,7 @@ install_deps() {
       sudo apt-get update
       sudo apt-get install -y --no-install-recommends $(apt_pick \
         gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64-x86-64-dev mingw-w64-tools \
-        python3-fonttools unzip p7zip-full cabextract curl xz-utils git ca-certificates \
+        python3-fonttools python3-gi unzip p7zip-full cabextract curl xz-utils git ca-certificates \
         pulseaudio-utils ffmpeg flac fonts-noto-core fonts-noto-cjk \
         libfreetype6 libfontconfig1 'libgnutls30t64|libgnutls30' libvulkan1 libwayland-client0 \
         libxkbcommon0 libpulse0 'libasound2t64|libasound2' libgl1 'libunwind8|libunwind-18' rustup)
@@ -190,18 +190,12 @@ say "Apple Music terms"
 U=$(id -un)
 S="prefix/drive_c/users/$U/AppData/Local/Packages/$PKG/Settings"
 if ! grep -q "AgreedToEULA" "$S/amshim-settings.txt" 2>/dev/null; then
-  echo "The app's first-run 'accept the terms' screen crashes under Wine."
-  echo "Setup can record your acceptance instead. Terms: $EULA_URL"
-  if [ -z "$EULA" ] && [ -t 0 ]; then
-    read -rp "Do you accept Apple's terms? [y/N] " r
-    case $r in [yYoO]*) EULA=y ;; esac
-  fi
   if [ "$EULA" = y ]; then
     mkdir -p "$S"
     printf 'L\tAgreedToEULA\t11\t1\n' >> "$S/amshim-settings.txt"
     echo "recorded"
   else
-    warn "not accepted: the app will crash on its first screen (run ./setup.sh again to accept)"
+    echo "the app shows them on first launch ($EULA_URL)"
   fi
 fi
 

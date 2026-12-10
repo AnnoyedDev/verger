@@ -41,7 +41,58 @@ pub unsafe extern "system" fn create_window_ex_w(ex: u32, class: *const u16, nam
         SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, 0x37);
         crate::pointer::site_created(h as usize);
     }
+    if !h.is_null() && cls == "WinUIDesktopWin32WindowClass" { hook_minimize(); }
     h
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetWindowsHookExW(id: i32, f: unsafe extern "system" fn(i32, usize, isize) -> isize, m: *mut c_void, tid: u32) -> *mut c_void;
+    fn CallNextHookEx(h: *mut c_void, code: i32, w: usize, l: isize) -> isize;
+    fn IsIconic(h: usize) -> i32;
+    fn PostMessageW(h: usize, msg: u32, w: usize, l: isize) -> i32;
+}
+#[link(name = "kernel32")]
+extern "system" { fn GetCurrentThreadId() -> u32; }
+
+static MINIMIZED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const WOKEN_MARK: isize = -1;
+
+unsafe fn hook_minimize() {
+    static THREADS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let tid = GetCurrentThreadId();
+    let mut t = THREADS.lock().unwrap();
+    if t.contains(&tid) { return; }
+    SetWindowsHookExW(5, minimize_cbt, std::ptr::null_mut(), tid);
+    SetWindowsHookExW(3, minimize_wake, std::ptr::null_mut(), tid);
+    t.push(tid);
+}
+
+unsafe extern "system" fn minimize_cbt(code: i32, w: usize, l: isize) -> isize {
+    use std::sync::atomic::Ordering::Relaxed;
+    match code {
+        1 if matches!(l, 2 | 6 | 7 | 11) => MINIMIZED.store(w, Relaxed),
+        8 if w & 0xfff0 == 0xf120 && l == 0 => {
+            let h = MINIMIZED.load(Relaxed);
+            if h != 0 && IsIconic(h) != 0 { return 1; }
+        }
+        8 if w & 0xfff0 == 0xf120 && l == WOKEN_MARK && IsIconic(WOKEN.swap(0, Relaxed)) == 0 => return 1,
+        _ => {}
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, w, l)
+}
+
+unsafe extern "system" fn minimize_wake(code: i32, w: usize, l: isize) -> isize {
+    use std::sync::atomic::Ordering::Relaxed;
+    if code == 0 && w == 1 {
+        let m = &*(l as *const [usize; 2]);
+        if m[1] as u32 == 0x50 && m[0] != 0 && MINIMIZED.compare_exchange(m[0], 0, Relaxed, Relaxed).is_ok() && IsIconic(m[0]) != 0 {
+            WOKEN.store(m[0], Relaxed);
+            PostMessageW(m[0], 0x112, 0xf120, WOKEN_MARK);
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, w, l)
 }
 
 #[export_name = "OpenThemeData"]

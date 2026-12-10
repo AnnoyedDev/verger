@@ -16,9 +16,9 @@ Apple Music for Windows, running on Linux through Wine.
 
 ## Status
 
-Working: sign-in, library, private playlists, search, radio, playback (HTTP and HLS) including lossless ALAC, lyrics, queue, right-click menus, double-click to play, artist and album links, carousel arrows, volume, settings, window resizing, mouse wheel, non-Latin titles.
+Working: sign-in, library, private playlists, search, radio, playback (HTTP and HLS) including lossless ALAC, lyrics, queue, right-click menus, double-click to play, artist and album links, carousel arrows, drag and drop to playlists and the queue, seeking, smooth scrolling, the mini player, media keys and the desktop media controls (MPRIS, needs python-gobject), volume, settings, window resizing, mouse wheel, non-Latin titles.
 
-Not yet: the first-run "accept the terms" screen (setup records your acceptance instead), seeking from the progress bar, the mini player, media keys, animated covers, hover colors on the window buttons, smooth scrolling.
+Not yet: animated covers, the mini player's button back to the main window (click the main window in the taskbar instead), dragging along the progress bar from the track (click it or grab the handle: a fast drag can crash the audio agent, then restart the app).
 
 ## Install
 
@@ -43,7 +43,7 @@ The script does everything in one go and can be run again safely:
 3. unpacks the app into `app/`;
 4. fetches the three Microsoft components described in [`stubs/redist/README.md`](stubs/redist/README.md);
 5. creates the Wine prefix, builds the shims and installs WebView2;
-6. asks whether you accept [Apple's terms](https://www.apple.com/legal/internet-services/itunes/), because the app's own screen for that crashes.
+6. points you to [Apple's terms](https://www.apple.com/legal/internet-services/itunes/), which the app asks you to accept on first launch (`--accept-eula` records your acceptance instead).
 
 About 2 GB of disk space is needed.
 
@@ -80,7 +80,6 @@ To uninstall, delete the folder. Everything, including your Apple session, lives
 
 | Symptom | Fix |
 | --- | --- |
-| Crash right at start, log ends with `c0000602` after `LicenseAgreementControl` | the terms were not accepted: run `./setup.sh` again and answer `y` |
 | The window stays frozen | `./env.sh wineserver -k`, then start again |
 | No sound | check that PipeWire or PulseAudio runs (`pactl info`) |
 | Asian titles show as boxes | install the Noto CJK fonts |

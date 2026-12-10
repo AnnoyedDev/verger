@@ -45,7 +45,7 @@ unsafe extern "system" fn du_put_thumb(_: *mut Obj, v: *mut Obj) -> Hr {
     if !old.is_null() { release(old); }
     S_OK
 }
-unsafe extern "system" fn du_ok(_: *mut Obj) -> Hr { S_OK }
+unsafe extern "system" fn du_ok(_: *mut Obj) -> Hr { send(); S_OK }
 const IID_MUSIC2: Guid = Guid(0x00368462, 0x97d3, 0x44b9, [0xb0, 0x0f, 0x00, 0x8a, 0xfc, 0xef, 0xaf, 0x18]);
 static MUSIC: std::sync::Mutex<[String; 4]> = std::sync::Mutex::new([String::new(), String::new(), String::new(), String::new()]);
 static TRACK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -69,6 +69,77 @@ unsafe extern "system" fn mp_get<const I: usize>(_: *mut Obj, v: *mut *mut c_voi
 unsafe extern "system" fn mp_put<const I: usize>(_: *mut Obj, v: *mut c_void) -> Hr { MUSIC.lock().unwrap()[I] = hstring_to_string(v); S_OK }
 
 static ORIG: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static ORIG_STATUS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static STATUS: AtomicI32 = AtomicI32::new(0);
+static SOCK: std::sync::OnceLock<std::net::UdpSocket> = std::sync::OnceLock::new();
+static HANDLERS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+const IID_ARGS: Guid = Guid(0xb7f47116, 0xa56f, 0x4dc8, [0x9e, 0x11, 0x92, 0x03, 0x1f, 0x4a, 0x87, 0xc2]);
+const IID_AGILE: Guid = Guid(0x94ea2b94, 0xe9cc, 0x49e0, [0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90]);
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Args { vtbl: *const *const (), button: i32 }
+unsafe impl Sync for Args {}
+unsafe extern "system" fn args_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+    let i = *iid;
+    if i == IID_IUNKNOWN || i == IID_IINSPECTABLE || i == IID_ARGS || i == IID_AGILE { *out = o; return S_OK; }
+    *out = std::ptr::null_mut();
+    E_NOINTERFACE
+}
+unsafe extern "system" fn args_button(o: *mut Obj, v: *mut i32) -> Hr { *v = (*(o as *mut Args)).button; S_OK }
+static ARGS_VTBL: Vtbl<7> = Vtbl([
+    args_qi as *const (), addref as *const (), release_static as *const (), getiids as *const (), getname as *const (), gettrust as *const (),
+    args_button as *const (),
+]);
+static ARGS: [Args; 8] = {
+    let mut a = [Args { vtbl: ARGS_VTBL.0.as_ptr(), button: 0 }; 8];
+    let mut i = 0;
+    while i < 8 { a[i].button = i as i32; i += 1; }
+    a
+};
+unsafe extern "system" fn add_pressed(o: *mut Obj, h: *mut Obj, token: *mut i64) -> Hr {
+    slot::<unsafe extern "system" fn(*mut Obj) -> u32>(h, 1)(h);
+    let mut v = HANDLERS.lock().unwrap();
+    v.push((h as usize, o as usize));
+    *token = v.len() as i64;
+    S_OK
+}
+unsafe extern "system" fn remove_pressed(_: *mut Obj, token: i64) -> Hr {
+    let h = HANDLERS.lock().unwrap().get_mut((token - 1) as usize).map(|e| std::mem::take(&mut e.0));
+    if let Some(h) = h.filter(|&h| h != 0) { release(h as *mut Obj); }
+    S_OK
+}
+unsafe extern "system" fn put_status(o: *mut Obj, v: i32) -> Hr {
+    STATUS.store(v, Ordering::Relaxed);
+    send();
+    std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj, i32) -> Hr>(*ORIG_STATUS.get().unwrap())(o, v)
+}
+fn send() {
+    if let Some(s) = SOCK.get() {
+        let m = MUSIC.lock().unwrap();
+        let _ = s.send(format!("{}\n{}\n{}\n{}\n{}", STATUS.load(Ordering::Relaxed), m[0], m[2], m[3], m[1]).as_bytes());
+    }
+}
+unsafe fn press(b: usize) {
+    let hs = HANDLERS.lock().unwrap().clone();
+    for (h, o) in hs.into_iter().filter(|e| e.0 != 0) {
+        slot::<unsafe extern "system" fn(usize, usize, *const Args) -> Hr>(h as *mut Obj, 3)(h, o, &ARGS[b]);
+    }
+}
+fn listen(port: u16) {
+    let Ok(s) = std::net::UdpSocket::bind("127.0.0.1:0") else { return };
+    if s.connect(("127.0.0.1", port)).is_err() { return; }
+    let Ok(r) = s.try_clone() else { return };
+    let _ = SOCK.set(s);
+    send();
+    std::thread::spawn(move || {
+        unsafe { CoInitializeEx(std::ptr::null_mut(), 0) };
+        let mut b = [0u8; 16];
+        while let Ok(n) = r.recv(&mut b) {
+            if n == 1 && (b'0'..b'8').contains(&b[0]) { unsafe { press((b[0] - b'0') as usize) }; }
+        }
+    });
+}
+#[link(name = "ole32")] extern "system" { fn CoInitializeEx(r: *mut c_void, model: u32) -> Hr; }
 
 unsafe extern "system" fn get_for_window(o: *mut Obj, hwnd: *mut c_void, iid: *const Guid, out: *mut *mut Obj) -> Hr {
     type F = unsafe extern "system" fn(*mut Obj, *mut c_void, *const Guid, *mut *mut Obj) -> Hr;
@@ -80,6 +151,13 @@ unsafe extern "system" fn get_for_window(o: *mut Obj, hwnd: *mut c_void, iid: *c
             crate::extend::add_weak_source(p, &[IID_SMTC]);
             crate::extend::add_interface(p, &[IID_SMTC], IID_SMTC2, &SMTC2_VTBL.0);
             let c = qi(p, &IID_SMTC);
+            if !c.is_null() {
+                ORIG_STATUS.get_or_init(|| slot::<usize>(c, 7));
+                patch_vtbl(c, 7, put_status as *const ());
+                patch_vtbl(c, 32, add_pressed as *const ());
+                patch_vtbl(c, 33, remove_pressed as *const ());
+                if let Some(port) = std::env::var("AMSHIM_MPRIS").ok().and_then(|v| v.parse().ok()) { listen(port); }
+            }
             let mut du = std::ptr::null_mut();
             if !c.is_null() && slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(c, 8)(c, &mut du) >= 0 && !du.is_null() {
                 for (i, f) in [(6, du_get_type as *const ()), (7, du_put_type as *const ()), (8, du_get_id as *const ()), (9, du_put_id as *const ()),

@@ -342,6 +342,7 @@ pub unsafe fn hook_dxgi() {
     patch_vtbl(fac, 23, event_unregister as *const ());
     patch_vtbl(fac, 30, event_register as *const ());
     patch_vtbl(fac, 31, event_unregister as *const ());
+    patch_vtbl(fac, 24, swapchain_for_composition as *const ());
     let mut ad = std::ptr::null_mut();
     if slot::<unsafe extern "system" fn(*mut Obj, u32, *mut *mut Obj) -> Hr>(fac, 12)(fac, 0, &mut ad) >= 0 && !ad.is_null() {
         let mut out = std::ptr::null_mut();
@@ -352,6 +353,15 @@ pub unsafe fn hook_dxgi() {
         release(ad);
     }
     release(fac);
+}
+
+unsafe extern "system" fn swapchain_for_composition(fac: *mut Obj, dev: *mut Obj, desc: *const c_void, restrict: *mut Obj, out: *mut *mut Obj) -> Hr {
+    let class: Vec<u16> = "Static\0".encode_utf16().collect();
+    let hwnd = crate::folders::create_window_ex_w(0, class.as_ptr(), std::ptr::null(), 0x8000_0000, 0, 0, 1, 1,
+        std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+    if hwnd.is_null() { return E_FAIL; }
+    slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *mut c_void, *const c_void, *const c_void, *mut Obj, *mut *mut Obj) -> Hr>(fac, 15)(
+        fac, dev, hwnd, desc, std::ptr::null(), restrict, out)
 }
 
 unsafe extern "system" fn wait_vblank(_: *mut Obj) -> Hr {

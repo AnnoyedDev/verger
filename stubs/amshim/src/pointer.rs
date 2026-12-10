@@ -1,4 +1,4 @@
-use crate::pointerconv::translate;
+use crate::pointerconv::{translate, wheel_steps, WHEEL_SPLIT};
 use std::ffi::c_void;
 use std::sync::Mutex;
 
@@ -54,7 +54,10 @@ unsafe fn ensure_hook(tid: u32) {
 static SINKS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
 
 pub unsafe fn new_sink(mit_window: usize) -> *mut c_void {
-    SINKS.lock().unwrap().push((0, mit_window, 0));
+    let mut s = SINKS.lock().unwrap();
+    let site = SITES.lock().unwrap().iter().rev().copied().find(|h| !s.iter().any(|e| e.2 == *h) && IsWindow(*h as *mut c_void) != 0).unwrap_or(0);
+    s.push((0, mit_window, site));
+    drop(s);
     hook_attach();
     std::ptr::null_mut()
 }
@@ -95,8 +98,20 @@ unsafe fn patch_xaml_wheel() {
 unsafe fn patch_xaml_change_view(m: *mut u8) {
     const SITE: usize = 0x523e12;
     let cur = std::slice::from_raw_parts(m.add(SITE), 5);
-    if cur == [0xc6, 0x44, 0x24, 0x48, 0x00] { crate::diag::patch(m.add(SITE + 4), &[1]); }
-    else if cur != [0xc6, 0x44, 0x24, 0x48, 0x01] { crate::diag::trace("change view: unknown Microsoft.UI.Xaml.dll build, animated ChangeView left to DirectManipulation"); }
+    if cur != [0xc6, 0x44, 0x24, 0x48, 0x00] { crate::diag::trace("change view: unknown Microsoft.UI.Xaml.dll build, animated ChangeView left to DirectManipulation"); return; }
+    crate::diag::patch(m.add(SITE + 4), &[1]);
+    crate::scrollanim::hook(m);
+}
+unsafe fn split_wheel(m: &mut Msg) {
+    let steps = wheel_steps((m.wparam >> 16) as u16 as i16);
+    if steps.len() < 2 { return; }
+    let low = m.wparam & 0xffff;
+    m.wparam = low | ((steps[0] as u16 as usize) << 16);
+    let (hwnd, msg, lparam) = (m.hwnd, m.message, m.lparam);
+    std::thread::spawn(move || for s in &steps[1..] {
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        PostMessageW(hwnd, msg, low | WHEEL_SPLIT | ((*s as u16 as usize) << 16), lparam);
+    });
 }
 fn delegate_of(hwnd: usize) -> Option<(usize, u32, usize, usize)> {
     let sinks = SINKS.lock().unwrap().clone();
@@ -109,10 +124,12 @@ fn delegate_of(hwnd: usize) -> Option<(usize, u32, usize, usize)> {
 unsafe extern "system" fn hook(code: i32, w: usize, l: isize) -> isize {
     if code == 0 && w == 1 {
         let m = &mut *(l as *mut Msg);
+        if m.hwnd == 0 && m.message == crate::dragdrop::WM_DRAG { crate::dragdrop::pump(); m.message = 0; }
         if m.hwnd == 0 && m.message == WM_DELIVER {
             let tid = GetCurrentThreadId();
             let mine: Vec<_> = { let mut p = PENDING.lock().unwrap(); let (a, b) = p.drain(..).partition(|e| e.0 == tid); *p = b; a };
             for (_, mut msg, cb, ctx, info) in mine {
+                if crate::dragdrop::active() { crate::dragdrop::pointer(info.flags, info.px); if info.flags & 4 != 0 { continue; } }
                 CUR.with(|c| c.set(Some(info)));
                 let r = std::mem::transmute::<usize, unsafe extern "system" fn(*mut Msg, usize) -> isize>(cb)(&mut msg, ctx);
                 if r == 1 { delegated_input_verdict(&msg, 1); }
@@ -133,6 +150,9 @@ unsafe extern "system" fn hook(code: i32, w: usize, l: isize) -> isize {
             if let Some(k) = q.iter().position(|e| e.0 == m.hwnd) { let (_, i) = q.remove(k); CUR.with(|c| c.set(Some(i))); }
         }
         if delegate.is_none() && !THREADS.lock().unwrap().contains(&GetCurrentThreadId()) { return CallNextHookEx(std::ptr::null_mut(), code, w, l); }
+        if matches!(m.message, 0x20a | 0x20e) {
+            if m.wparam & WHEEL_SPLIT != 0 { m.wparam &= !WHEEL_SPLIT; } else { split_wheel(m); }
+        }
         {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if (0x200..=0x20e).contains(&m.message) && N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {

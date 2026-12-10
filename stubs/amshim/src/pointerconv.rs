@@ -32,6 +32,13 @@ pub fn translate(msg: u32, wparam: usize) -> Option<Pointer> {
     Some(Pointer { msg: m, hiword: (base & 0xffff) as u16, flags: base | f, change, wheel: 0 })
 }
 
+pub const WHEEL_SPLIT: usize = 0x8000;
+
+pub fn wheel_steps(delta: i16) -> Vec<i16> {
+    if delta == 0 || delta % 120 != 0 { return vec![delta]; }
+    [30, 25, 20, 15, 12, 9, 6, 3].iter().map(|s| s * (delta / 120)).collect()
+}
+
 pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
     code.len() >= 5 && code[0] == 0xe8 && (site as i64 + 5 + i32::from_le_bytes([code[1], code[2], code[3], code[4]]) as i64) == target as i64
 }
@@ -51,6 +58,15 @@ mod tests {
         let w = translate(0x20a, (0xff88usize << 16) | 0).unwrap();
         assert_eq!((w.msg, w.wheel), (WM_POINTERWHEEL, -120));
         assert_eq!(translate(0xa0, 0), None);
+    }
+    #[test]
+    fn wheel_split() {
+        assert_eq!(wheel_steps(-120).iter().sum::<i16>(), -120);
+        assert_eq!(wheel_steps(360).iter().sum::<i16>(), 360);
+        assert_eq!(wheel_steps(360)[0], 90);
+        assert_eq!(wheel_steps(-120).len(), 8);
+        assert_eq!(wheel_steps(37), vec![37]);
+        assert_eq!(wheel_steps(0), vec![0]);
     }
     #[test]
     fn call_site() {

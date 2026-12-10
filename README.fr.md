@@ -16,9 +16,9 @@ Faire tourner l'app Windows d'Apple Music sous Linux, avec Wine.
 
 ## Où en est le projet
 
-On peut se connecter, parcourir sa bibliothèque et ses playlists privées, chercher, écouter la radio et les morceaux, y compris en lossless (ALAC). Les paroles, la file d'attente, les menus du clic droit, le double-clic pour lancer un morceau, les liens vers les artistes et les albums, les flèches des carrousels, le volume, les réglages, le redimensionnement et la molette marchent aussi, tout comme les titres en écritures non latines.
+On peut se connecter, parcourir sa bibliothèque et ses playlists privées, chercher, écouter la radio et les morceaux, y compris en lossless (ALAC). Les paroles, la file d'attente, les menus du clic droit, le double-clic pour lancer un morceau, les liens vers les artistes et les albums, les flèches des carrousels, le glisser-déposer vers les playlists et la file d'attente, le déplacement dans un morceau, le défilement fluide, le mini-lecteur, les touches multimédia et les contrôles média du bureau (MPRIS, nécessite python-gobject), le volume, les réglages, le redimensionnement et la molette marchent aussi, tout comme les titres en écritures non latines.
 
-Il manque encore l'écran « accepter les conditions » du premier lancement (le script enregistre votre accord à sa place), le déplacement dans la barre de progression, le mini-lecteur, les touches multimédia, les pochettes animées, la couleur de survol des boutons de fenêtre et le défilement fluide.
+Il manque encore les pochettes animées, le retour du mini-lecteur vers la fenêtre principale (cliquez sur la fenêtre principale dans la barre des tâches) et le glisser le long de la barre de progression en partant de la piste (cliquez dessus ou attrapez le curseur : un glisser rapide peut faire planter l'agent audio, il faut alors relancer l'app).
 
 ## Installation
 
@@ -43,7 +43,7 @@ Le script fait tout d'un coup, et on peut le relancer sans risque, il saute ce q
 3. décompresse l'app dans `app/` ;
 4. récupère les trois composants Microsoft présentés dans [`stubs/redist/README.fr.md`](stubs/redist/README.fr.md) ;
 5. crée le préfixe Wine, compile les shims et installe WebView2 ;
-6. vous demande si vous acceptez les [conditions d'Apple](https://www.apple.com/legal/internet-services/itunes/), puisque l'écran prévu pour ça dans l'app plante.
+6. vous indique les [conditions d'Apple](https://www.apple.com/legal/internet-services/itunes/), que l'app vous demande d'accepter au premier lancement (`--accept-eula` enregistre votre accord à sa place).
 
 Comptez environ 2 Go d'espace disque.
 
@@ -80,7 +80,6 @@ Pour désinstaller, supprimez le dossier : tout y est, votre session Apple compr
 
 | Ce qui se passe | Quoi faire |
 | --- | --- |
-| Plantage dès le lancement, le log finit par `c0000602` juste après `LicenseAgreementControl` | les conditions n'ont pas été acceptées : relancez `./setup.sh` et répondez `y` |
 | La fenêtre reste figée | `./env.sh wineserver -k`, puis relancez |
 | Pas de son | vérifiez que PipeWire ou PulseAudio tourne (`pactl info`) |
 | Des carrés à la place des titres asiatiques | installez les polices Noto CJK |

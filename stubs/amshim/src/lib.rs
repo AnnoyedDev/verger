@@ -59,6 +59,8 @@ pub mod xmltree;
 pub mod settingsfile;
 pub mod pointerconv;
 pub mod ninput;
+#[cfg(windows)]
+pub mod scrollanim;
 pub mod codec;
 pub mod httpcore;
 #[cfg(windows)]
@@ -79,6 +81,8 @@ pub mod uisettings;
 pub mod extend;
 #[cfg(windows)]
 pub mod package;
+#[cfg(windows)]
+pub mod dragdrop;
 
 #[cfg(windows)]
 #[no_mangle]
@@ -109,6 +113,7 @@ pub unsafe extern "system" fn DllGetActivationFactory(class: *mut std::ffi::c_vo
         "Windows.Storage.Streams.DataWriter" => datawriter::factory(),
         "Windows.ApplicationModel.DesignMode" => designmode::factory(class),
         "Windows.Management.Deployment.PackageManager" => pkgmgr::factory(class),
+        n if n.starts_with("Windows.ApplicationModel.DataTransfer.DragDrop.Core.") => dragdrop::factory(n),
         n if n.starts_with("Windows.Web.Http.") => http::factory(n),
         n if n.starts_with("Windows.Data.Xml.Dom.") => xml::factory(n),
         n if n.starts_with("Windows.Foundation.Diagnostics.") => logging::factory(n),
