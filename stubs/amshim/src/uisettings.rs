@@ -33,3 +33,16 @@ pub unsafe fn factory(class: *mut c_void) -> *mut Obj {
     });
     fac
 }
+
+#[link(name = "advapi32")]
+extern "system" { fn RegGetValueW(k: isize, sub: *const u16, v: *const u16, f: u32, t: *mut u32, d: *mut c_void, n: *mut u32) -> i32; }
+
+pub fn apps_dark() -> bool {
+    static DARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DARK.get_or_init(|| {
+        let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0".encode_utf16().collect();
+        let val: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+        let (mut v, mut n) = (1u32, 4u32);
+        unsafe { RegGetValueW(-0x7fffffff, sub.as_ptr(), val.as_ptr(), 0x10, std::ptr::null_mut(), &mut v as *mut u32 as *mut c_void, &mut n) == 0 && v == 0 }
+    })
+}

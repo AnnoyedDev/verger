@@ -483,7 +483,7 @@ mod win {
         let ctx = context(d3d.0);
         let layers: Vec<(*mut Obj, f32, f32)> = list.iter().filter(|(s, _, _)| { let s = data::<Surface>(s.0); s.d3d.0 == d3d.0 && s.fmt == fmt })
             .map(|(s, x, y)| (data::<Surface>(s.0).tex.lock().unwrap().tex.0, *x as f32, *y as f32)).collect();
-        let bg = [0xf3 as f32 / 255.0; 3];
+        let bg = [if crate::uisettings::apps_dark() { 0x20 } else { 0xf3 } as f32 / 255.0; 3];
         if !crate::d2d::compose(d3d.0, bb.0, fmt, &layers, [bg[0], bg[1], bg[2], 1.0]) {
         let mut rtv = std::ptr::null_mut();
         if slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *const c_void, *mut *mut Obj) -> Hr>(d3d.0, 9)(d3d.0, bb.0, std::ptr::null(), &mut rtv) >= 0 {
